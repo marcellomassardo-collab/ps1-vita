@@ -22,7 +22,44 @@
 #include "libretro.h"
 #include "video/gx.h"
 #include "platform/log.h"
-#include "font.h"
+#include <psp2/pvf.h>
+// menu text: the Vita's own system font (Latin, always in the firmware), drawn once into a cell atlas
+#define FONT_W 8   // layout cell at size 1
+#define FONT_H 16
+#define FCW 16     // atlas cell: 2x the layout cell, sharp at the menu sizes
+#define FCH 32
+static void *pvf_alloc(void *u, unsigned n) { (void)u; return malloc(n); }
+static void *pvf_realloc(void *u, void *p, unsigned n) { (void)u; return realloc(p, n); }
+static void pvf_free(void *u, void *p) { (void)u; free(p); }
+static int font_draw(unsigned char *px, int stride)
+{
+	ScePvfError e = 0;
+	ScePvfInitRec ir = { 0, 4, NULL, NULL, pvf_alloc, pvf_realloc, pvf_free };
+	ScePvfLibId lib = scePvfNewLib(&ir, &e);
+	if (!lib || e) return 0;
+	ScePvfFontId f = scePvfOpenDefaultLatinFontOnSharedMemory(lib, &e);
+	if (!f || e) { scePvfDoneLib(lib); return 0; }
+	scePvfSetEmboldenRate(f, 0.6f);
+	for (int ch = 33; ch < 127; ch++) {
+		ScePvfCharInfo ci;
+		for (float sz = 13.0f; sz >= 8.0f; sz -= 0.5f) { // smaller for the wide letters (M, W): one cell each
+			scePvfSetCharSize(f, sz, sz);
+			if (scePvfGetCharInfo(f, ch, &ci) == 0 && ci.glyphMetrics.width64 <= (FCW - 1) * 64) break;
+		} // (bitmapWidth/Left come back 0 here: the glyph metrics instead)
+		ScePvfUserImageBufferRec ib;
+		memset(&ib, 0, sizeof(ib));
+		ib.pixelFormat = SCE_PVF_USERIMAGE_DIRECT8;
+		ib.rect.width = FCW; ib.rect.height = FCH;
+		ib.bytesPerLine = stride;
+		ib.buffer = px + (ch - 32) * FCW;
+		ib.xPos64 = (FCW * 64 - (int)ci.glyphMetrics.width64) / 2 - ci.glyphMetrics.horizontalBearingX64; // centred in the cell
+		ib.yPos64 = 24 * 64; // baseline
+		scePvfGetCharGlyphImage(f, ch, &ib);
+	}
+	scePvfClose(f);
+	scePvfDoneLib(lib);
+	return 1;
+}
 
 #define DATA "ux0:data/ps1v"
 #define GAMES DATA "/games"
@@ -110,10 +147,11 @@ static void video_init(void)
 	{ const uint16_t q[6] = { 0, 1, 2, 1, 3, 2 }; memcpy(s_quad_idx, q, sizeof(q)); }
 	for (int i = 0; i < NTEX; i++)
 		s_tex[i] = gx_tex(1024, 512, GX_RGBA8, 1, 0); // bilinear; up to the core's enhanced 2x resolution
-	s_font = gx_tex(FONT_W * 96, FONT_H, GX_L8, 1, 0);
-	if (s_font)
-		for (int y = 0; y < FONT_H; y++)
-			memcpy(s_font->data + y * s_font->stride, font_px + y * FONT_W * 96, FONT_W * 96);
+	s_font = gx_tex(FCW * 96, FCH, GX_L8, 1, 0);
+	if (s_font) {
+		memset(s_font->data, 0, s_font->stride * FCH);
+		ps1v_log("video: system font %s", font_draw(s_font->data, s_font->stride) ? "ok" : "FAILED");
+	}
 	ps1v_log("video: programs %s", s_img && s_txt && s_fill ? "ok" : "FAILED");
 }
 
