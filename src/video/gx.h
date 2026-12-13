@@ -95,7 +95,11 @@ const uint16_t *gx_seq_indices(int count);
 
 int gx_frame_number(void);
 SceGxmContext *gx_context(void);
+void *gx_gpu_mem(unsigned size);
+unsigned gx_frame_next(void); // (offscreen scenes: the one being recorded, the last one finished)
+unsigned gx_frame_done(void);
 void gx_wait_offscreen(void); // the GPU done with the offscreen scenes (not the display queue)
+unsigned gx_off_wait_us(void); // (total time spent in gx_wait_offscreen)
 void gx_max_pending(int n); // frames that may wait in the display queue (1-3)
 
 #endif
