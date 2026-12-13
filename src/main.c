@@ -1076,6 +1076,7 @@ int main(void)
 			const unsigned long long a = sceKernelGetProcessTimeWide();
 			gx_end();
 			const unsigned long long b = sceKernelGetProcessTimeWide();
+			gx_max_pending(gxr_hw_frame() ? 2 : 3); // (3 for software frames = videos: see gx.c)
 			gx_swap();
 			t_end += b - a;
 			t_swap += sceKernelGetProcessTimeWide() - b;
