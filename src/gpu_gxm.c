@@ -18,6 +18,7 @@
 #include "video/gx.h"
 #include "platform/log.h"
 #include "gpu_gxm.h"
+#include <psp2/kernel/dmac.h>
 #include "../../pcsx_rearmed/plugins/gpulib/gpu.h"
 #include "../../pcsx_rearmed/plugins/gpulib/gpu_timing.h"
 
@@ -887,7 +888,7 @@ static void readback(int x0, int y0, int w, int h)
 		return;
 	scene_close();
 	s_nd = 0;
-	gx_finish();
+	gx_wait_offscreen(); // (not gx_finish: it waits for the display queue too)
 	static uint16_t lut[3][256];
 	if (!lut[0][255])
 		for (int i = 0; i < 256; i++) {
@@ -899,18 +900,29 @@ static void readback(int x0, int y0, int w, int h)
 	const float S = k_scale[gxr_level];
 	const uint32_t *src = (const uint32_t *)s_vram->data;
 	const int sw = s_vram->stride / 4;
-	// whole blocks (the rest of a block is up to date too afterwards)
+	// whole blocks (the rest of a block is up to date too afterwards). The scaled VRAM is GPU memory the CPU reads
+	// uncached: each row's span comes over by DMA into normal memory first (pixel by pixel it was ~17 ms a frame in
+	// MediEvil's videos, which the GPU draws over every frame)
+	static uint32_t rowbuf[2048 + 16];
 	for (int by = 0; by < 16; by++) {
 		if (!need[by])
 			continue;
-		for (int bx = 0; bx < 32; bx++) {
-			if (!(need[by] >> bx & 1))
-				continue;
-			for (int y = by * 32; y < by * 32 + 32; y++) {
-				const uint32_t *row = src + (int)((y + 0.5f) * S) * sw;
+		int b0 = 0, b1 = 31;
+		while (!(need[by] >> b0 & 1)) b0++;
+		while (!(need[by] >> b1 & 1)) b1--;
+		const int p0 = (int)((b0 * 32 + 0.5f) * S), p1 = (int)((b1 * 32 + 31 + 0.5f) * S) + 1;
+		static uint16_t xi[1024]; // (the source pixel of each PS1 column, in rowbuf)
+		for (int x = b0 * 32; x < b1 * 32 + 32; x++)
+			xi[x] = (uint16_t)((int)((x + 0.5f) * S) - p0);
+		for (int y = by * 32; y < by * 32 + 32; y++) {
+			sceDmacMemcpy(rowbuf, src + (int)((y + 0.5f) * S) * sw + p0, (p1 - p0) * 4);
+			for (int bx = b0; bx <= b1; bx++) {
+				if (!(need[by] >> bx & 1))
+					continue;
 				uint16_t *dst = gpu.vram + y * 1024 + bx * 32;
+				const uint16_t *xs = xi + bx * 32;
 				for (int c = 0; c < 32; c++) {
-					const uint32_t p = row[(int)((bx * 32 + c + 0.5f) * S)];
+					const uint32_t p = rowbuf[xs[c]];
 					dst[c] = lut[0][p & 0xff] | lut[1][(p >> 8) & 0xff] | lut[2][(p >> 16) & 0xff] | (uint16_t)((p >> 31) << 15);
 				}
 			}

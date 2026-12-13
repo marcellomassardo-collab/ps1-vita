@@ -95,5 +95,7 @@ const uint16_t *gx_seq_indices(int count);
 
 int gx_frame_number(void);
 SceGxmContext *gx_context(void);
+void gx_wait_offscreen(void); // the GPU done with the offscreen scenes (not the display queue)
+void gx_max_pending(int n); // frames that may wait in the display queue (1-3)
 
 #endif

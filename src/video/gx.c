@@ -20,7 +20,7 @@
 #define DISP_W 960
 #define DISP_H 544
 #define DISP_STRIDE 960
-#define DISP_BUFS 3
+#define DISP_BUFS 4
 #define RT_W 512
 #define RT_H 256
 #define TEMP_SEG (6 * 1024 * 1024) // per-frame temp memory (vertices, indices)
@@ -40,7 +40,13 @@ static void *s_disp_addr[DISP_BUFS];
 static SceGxmSyncObject *s_disp_sync[DISP_BUFS];
 static int s_front, s_back;
 static int s_vsync;
+// frames waiting in the display queue: up to 3 (videos: the core near 16 ms with ups and downs, a 2-deep queue made
+// every slow frame miss a vblank: FF9's videos 48 -> 58 fps), but at most s_max_pending (2 in play: no extra input lag)
+static volatile int s_pending;
+static int s_max_pending = 2;
+void gx_max_pending(int n) { s_max_pending = n < 1 ? 1 : n > 3 ? 3 : n; }
 static volatile unsigned int *s_notif;
+static unsigned int s_off_count; // offscreen scenes ended (notification s_notif[1])
 static unsigned int s_submitted;   // frames pushed to the display queue
 static int s_frame_ready;          // already waited on this frame's fence?
 static uint8_t *s_temp_base;
@@ -110,6 +116,7 @@ static void display_cb(const void *data)
 	fb.width = DISP_W;
 	fb.height = DISP_H;
 	sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME);
+	__sync_fetch_and_sub(&s_pending, 1);
 	if (s_vsync)
 		sceDisplayWaitVblankStart();
 }
@@ -191,7 +198,7 @@ int gx_init(int vsync)
 	s_vsync = vsync;
 	SceGxmInitializeParams ip;
 	memset(&ip, 0, sizeof(ip));
-	ip.displayQueueMaxPendingCount = 2;
+	ip.displayQueueMaxPendingCount = 3;
 	ip.displayQueueCallback = display_cb;
 	ip.displayQueueCallbackDataSize = sizeof(DispData);
 	ip.parameterBufferSize = SCE_GXM_DEFAULT_PARAMETER_BUFFER_SIZE;
@@ -265,6 +272,7 @@ int gx_init(int vsync)
 
 	s_notif = sceGxmGetNotificationRegion();
 	*s_notif = 0;
+	s_notif[1] = 0;
 	s_temp_base = (uint8_t *)gpu_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, TEMP_SEG * DISP_BUFS, SCE_GXM_MEMORY_ATTRIB_READ, NULL);
 	s_seq = (uint16_t *)gpu_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 65536 * 2, SCE_GXM_MEMORY_ATTRIB_READ, NULL);
 	if (!s_temp_base || !s_seq)
@@ -712,8 +720,11 @@ void gx_end(void)
 		n.address = s_notif;
 		n.value = s_submitted + 1;
 		sceGxmEndScene(s_ctx, NULL, &n);
-	} else {
-		const int r = sceGxmEndScene(s_ctx, NULL, NULL);
+	} else { // (offscreen scenes signal too: gx_wait_offscreen waits for them alone)
+		SceGxmNotification n;
+		n.address = s_notif + 1;
+		n.value = ++s_off_count;
+		const int r = sceGxmEndScene(s_ctx, NULL, &n);
 		static int logged;
 		if (r < 0 && logged < 5) {
 			logged++;
@@ -730,8 +741,11 @@ void gx_swap(void)
 		RSTV_LOG("gx: swap %u", s_submitted);
 	}
 	sceGxmPadHeartbeat(&s_disp_surf[s_back], s_disp_sync[s_back]);
+	while (s_pending >= s_max_pending)
+		sceDisplayWaitVblankStart();
 	DispData d;
 	d.addr = s_disp_addr[s_back];
+	__sync_fetch_and_add(&s_pending, 1);
 	sceGxmDisplayQueueAddEntry(s_disp_sync[s_front], s_disp_sync[s_back], &d);
 	s_front = s_back;
 	s_back = (s_back + 1) % DISP_BUFS;
@@ -790,6 +804,14 @@ void gx_dump_front(const char *path)
 	fclose(f);
 }
 #endif
+
+// waits until the GPU has finished the last offscreen scene (and all before it). Not sceGxmFinish: that one waits for
+// the display queue too, up to a vblank (a read back of the VRAM every frame in MediEvil's videos: 17 ms a frame)
+void gx_wait_offscreen(void)
+{
+	while (*(volatile uint32_t *)(s_notif + 1) != s_off_count)
+		sceKernelDelayThread(20);
+}
 
 void gx_finish(void)
 {

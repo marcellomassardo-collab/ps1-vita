@@ -7,7 +7,9 @@ set(VITA_TITLEID "PS1VITA01")
 set(VITA_VERSION "01.00")
 set(CORE "${CMAKE_SOURCE_DIR}/../pcsx_rearmed")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -mcpu=cortex-a9 -mfpu=neon -Wall -Wno-unused-result")
-add_executable(ps1v src/main.c src/sbrk.c src/gpu_gxm.c src/video/gx.c)
+set(PS1V_PAD 16 CACHE STRING "padding of the code segment (see src/pad.c)")
+add_executable(ps1v src/main.c src/sbrk.c src/gpu_gxm.c src/video/gx.c src/pad.c)
+set_source_files_properties(src/pad.c PROPERTIES COMPILE_DEFINITIONS PS1V_PAD=${PS1V_PAD})
 target_include_directories(ps1v PRIVATE src "${CORE}/deps/libretro-common/include")
 target_link_libraries(ps1v "${CORE}/pcsx_rearmed_libretro_vita.a"
   vitashark SceShaccCgExt SceShaccCg_stub taihen_stub SceKernelDmacMgr_stub SceGxm_stub SceDisplay_stub SceCommonDialog_stub
