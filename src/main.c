@@ -312,10 +312,20 @@ static void audio_sample(int16_t l, int16_t r)
 }
 
 // ---------------------------------------------------------------- input
+// the pad: a DualShock. Games that know it switch it to analog themselves (or the core's list does); L + R + START switches
+// it by hand, like the ANALOG button. In digital mode the left stick also works as the d-pad (games without analog support)
 static SceCtrlData s_pad;
+extern int padAnalogMode(unsigned int index);
 static void input_poll(void)
 {
 	sceCtrlPeekBufferPositive(0, &s_pad, 1);
+	if (!padAnalogMode(0)) {
+		const int dx = (int)s_pad.lx - 128, dy = (int)s_pad.ly - 128, T = 64; // (half way)
+		if (dx < -T) s_pad.buttons |= SCE_CTRL_LEFT;
+		if (dx > T) s_pad.buttons |= SCE_CTRL_RIGHT;
+		if (dy < -T) s_pad.buttons |= SCE_CTRL_UP;
+		if (dy > T) s_pad.buttons |= SCE_CTRL_DOWN;
+	}
 }
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id)
 {
@@ -369,6 +379,7 @@ static const struct { const char *k, *v; } s_opt[] = {
 	{ "pcsx_rearmed_spu_interpolation", "simple" },
 	{ "pcsx_rearmed_memcard1", "libretro" }, // (missing until 12/12: card 1 was empty, no game could save)
 	{ "pcsx_rearmed_memcard2", "disabled" },
+	{ "pcsx_rearmed_analog_combo", "l1+r1+start" }, // (the DualShock's ANALOG button)
 	{ NULL, NULL }
 };
 static bool environment(unsigned cmd, void *data)
@@ -586,6 +597,7 @@ static unsigned pressed(unsigned *old)
 }
 
 static int pause_menu(int in_game);
+static char s_game_title[112]; // (shown in the pause menu)
 // a game's name for the grid: without "(Adrenaline)" and the [..] tags, on two lines of 16 letters at most
 static void grid_name(const char *name, char *l1, char *l2)
 {
@@ -863,17 +875,24 @@ static int state_load(void)
 
 // 0 = resume, 1 = back to the game list, 2 = close the app
 // in_game 0: the settings from the game list (no states, no game to stop)
+// The look of Flycast's pause screen: the game dimmed behind a dark full-screen window, big buttons in a grid of three,
+// then the settings as rows (name left, value in a box right). Arrows move, X presses / changes, left/right change values
 static int pause_menu(int in_game)
 {
-	enum { M_RESUME, M_SAVE, M_LOAD, M_FPS, M_60, M_WIDE, M_BIL, M_RES, M_LIST, M_QUIT, M_N };
-	int vis[M_N], nv = 0;
+	enum { M_RESUME, M_SAVE, M_LOAD, M_LIST, M_QUIT, M_FPS, M_60, M_WIDE, M_BIL, M_RES, M_N };
+	enum { NB = M_QUIT + 1 }; // (the first NB items are buttons)
+	int vis[M_N], nv = 0, nbv = 0;
 	for (int i = 0; i < M_N; i++)
-		if (in_game || (i != M_SAVE && i != M_LOAD && i != M_LIST))
+		if (in_game || (i != M_SAVE && i != M_LOAD && i != M_LIST)) {
 			vis[nv++] = i;
+			if (i < NB) nbv++;
+		}
 	char msg[64] = "";
 	int sel = 0, wide_next = !file_exists(DATA "/4_3"), no60 = s_no60;
 	unsigned old = ~0u;
 	int was_touch = 1; // (the finger that opened the menu is still down)
+	const float TS = 1.15f; // text size (8 x 16 at 1)
+	const int nrows_b = (nbv + 2) / 3;
 	for (;;) {
 		SceCtrlData c;
 		sceCtrlPeekBufferPositive(0, &c, 1);
@@ -883,12 +902,22 @@ static int pause_menu(int in_game)
 		sceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1);
 		const int touch = td.reportNum > 0, tap = touch && !was_touch;
 		was_touch = touch;
-		if (p & SCE_CTRL_DOWN) sel = (sel + 1) % nv;
-		if (p & SCE_CTRL_UP) sel = (sel + nv - 1) % nv;
+		const int on_btn = sel < nbv;
+		if (p & SCE_CTRL_DOWN) {
+			if (on_btn && sel + 3 < nbv) sel += 3;
+			else if (on_btn) sel = sel / 3 == nrows_b - 1 ? nbv : (sel + 3 < nbv ? sel + 3 : nbv - 1);
+			else sel = sel + 1 < nv ? sel + 1 : 0;
+		}
+		if (p & SCE_CTRL_UP) {
+			if (on_btn) sel = sel >= 3 ? sel - 3 : nv - 1;
+			else sel = sel == nbv ? (nrows_b - 1) * 3 : sel - 1;
+		}
+		if (on_btn && (p & SCE_CTRL_LEFT)) sel = sel % 3 ? sel - 1 : sel;
+		if (on_btn && (p & SCE_CTRL_RIGHT)) sel = sel % 3 < 2 && sel + 1 < nbv ? sel + 1 : sel;
 		const int item = vis[sel];
 		if ((p & SCE_CTRL_CIRCLE) || tap || (p & SCE_CTRL_START) || ((p & SCE_CTRL_CROSS) && item == M_RESUME))
 			return 0;
-		const int dir = (p & SCE_CTRL_LEFT) ? -1 : (p & (SCE_CTRL_RIGHT | SCE_CTRL_CROSS)) ? 1 : 0;
+		const int dir = on_btn ? 0 : (p & SCE_CTRL_LEFT) ? -1 : (p & (SCE_CTRL_RIGHT | SCE_CTRL_CROSS)) ? 1 : 0;
 		if (dir) switch (item) {
 		case M_FPS:
 			s_show_fps = !s_show_fps;
@@ -924,46 +953,67 @@ static int pause_menu(int in_game)
 			if (f) { fprintf(f, "%d", l); fclose(f); }
 			break;
 		}
+		}
+		if (on_btn && (p & SCE_CTRL_CROSS)) switch (item) {
 		case M_SAVE:
-			if (p & SCE_CTRL_CROSS)
-				snprintf(msg, sizeof(msg), state_save() ? "State saved" : "Saving the state FAILED");
+			snprintf(msg, sizeof(msg), state_save() ? "State saved" : "Saving the state FAILED");
 			break;
 		case M_LOAD:
-			if (p & SCE_CTRL_CROSS) {
-				if (state_load()) return 0;
-				snprintf(msg, sizeof(msg), "No saved state for this game");
-			}
+			if (state_load()) return 0;
+			snprintf(msg, sizeof(msg), "No saved state for this game");
 			break;
 		case M_LIST:
-			if (p & SCE_CTRL_CROSS) return 1;
-			break;
+			return 1;
 		case M_QUIT:
-			if (p & SCE_CTRL_CROSS) return 2;
-			break;
+			return 2;
 		}
 		gx_frame_begin();
 		gx_begin(NULL);
 		fill(0, 0, 960, 544, 0, 0, 0, 1);
 		if (in_game) draw_game();
-		fill(200, 70, 760, 480, 0.04f, 0.05f, 0.09f, 0.92f);
-		text(224, 80, 1.5f, in_game ? "Pause" : "Settings", 0.6f, 0.8f, 1, 1);
-		char line[M_N][96];
-		snprintf(line[M_RESUME], 96, in_game ? "Resume" : "Back to the game list");
-		snprintf(line[M_SAVE], 96, "Save state (X)");
-		snprintf(line[M_LOAD], 96, "Load state (X)");
-		snprintf(line[M_LIST], 96, "Stop the game, back to the game list (X)");
-		snprintf(line[M_FPS], 96, "FPS counter: %s", s_show_fps ? "ON" : "OFF");
-		snprintf(line[M_60], 96, "60 fps patches (games that have one): %s  (next start)", no60 ? "OFF" : "ON");
-		snprintf(line[M_WIDE], 96, "Screen: %s  (next start)", wide_next ? "16:9" : "4:3");
-		snprintf(line[M_BIL], 96, "Texture filter: %s", s_bil_user == 3 ? "bilinear, everything (3D, 2D, text)" : s_bil_user == 2 ? "anisotropic, 3D" : s_bil_user ? "bilinear, 3D" : "off");
-		snprintf(line[M_RES], 96, "Max resolution: %s", k_res_name[gxr_level_max]);
-		snprintf(line[M_QUIT], 96, "Quit the app (X)");
-		for (int i = 0; i < nv; i++) {
-			const float y = 124 + i * 30.0f;
-			if (i == sel) fill(214, y - 4, 746, y + 24, 0.2f, 0.35f, 0.6f, 1);
-			text(232, y, 1, line[vis[i]], 1, 1, 1, 1);
+		fill(0, 0, 960, 544, 0.06f, 0.06f, 0.06f, 0.8f); // (Flycast: window background, 80 %)
+		// title
+		text(24, 16, TS * 1.3f, in_game ? (s_game_title[0] ? s_game_title : "Pause") : "Settings", 1, 1, 1, 1);
+		fill(24, 50, 936, 51, 0.43f, 0.43f, 0.5f, 0.5f);
+		// buttons: 3 a row
+		static const char *bname[NB] = { "Resume", "Save state", "Load state", "Game list", "Quit" };
+		const float bw = 296, bh = 50, bx0 = 24, by0 = 64, gap = 12;
+		for (int i = 0; i < nbv; i++) {
+			const float x = bx0 + (i % 3) * (bw + gap), y = by0 + (i / 3) * (bh + gap);
+			const int hi = i == sel;
+			if (hi) fill(x, y, x + bw, y + bh, 0.26f, 0.59f, 0.98f, 1);
+			else fill(x, y, x + bw, y + bh, 0.26f, 0.59f, 0.98f, 0.4f);
+			const char *name = vis[i] == M_RESUME && !in_game ? "Back to the game list" : bname[vis[i]];
+			text(x + 16, y + (bh - FONT_H * TS) / 2, TS, name, 1, 1, 1, 1);
 		}
-		text(224, 444, 1, msg[0] ? msg : in_game ? "X/arrows change   O or tap: resume" : "X/arrows change   O: back", msg[0] ? 1 : 0.6f, msg[0] ? 0.9f : 0.65f, msg[0] ? 0.4f : 0.75f, 1);
+		// settings
+		const float sy0 = by0 + nrows_b * (bh + gap) + 8;
+		text(24, sy0, TS, "Settings", 0.6f, 0.8f, 1, 1);
+		fill(24, sy0 + 22, 936, sy0 + 23, 0.43f, 0.43f, 0.5f, 0.5f);
+		char val[M_N][64];
+		static const char *sname[M_N] = { [M_FPS] = "FPS counter", [M_60] = "60 fps patches (next start)", [M_WIDE] = "Screen (next start)",
+			[M_BIL] = "Texture filter", [M_RES] = "Max resolution" };
+		snprintf(val[M_FPS], 64, "%s", s_show_fps ? "On" : "Off");
+		snprintf(val[M_60], 64, "%s", no60 ? "Off" : "On");
+		snprintf(val[M_WIDE], 64, "%s", wide_next ? "16:9" : "4:3");
+		snprintf(val[M_BIL], 64, "%s", s_bil_user == 3 ? "Bilinear, everything" : s_bil_user == 2 ? "Anisotropic, 3D" : s_bil_user ? "Bilinear, 3D" : "Off");
+		snprintf(val[M_RES], 64, "%s", k_res_name[gxr_level_max]);
+		for (int i = nbv; i < nv; i++) {
+			const float y = sy0 + 32 + (i - nbv) * 34.0f;
+			const int it = vis[i];
+			if (i == sel) fill(24, y - 3, 936, y + 27, 0.26f, 0.59f, 0.98f, 0.31f); // (Flycast: header/selection)
+			text(36, y + (24 - FONT_H * TS) / 2, TS, sname[it], 1, 1, 1, 1);
+			const float vw = 300; // value box (Flycast: frame background)
+			fill(936 - 12 - vw, y - 1, 936 - 12, y + 25, 0.16f, 0.29f, 0.48f, i == sel ? 1.0f : 0.54f);
+			const float tw = strlen(val[it]) * FONT_W * TS;
+			text(936 - 12 - vw / 2 - tw / 2, y + (24 - FONT_H * TS) / 2, TS, val[it], 1, 1, 1, 1);
+			if (i == sel) {
+				text(936 - 12 - vw + 8, y + (24 - FONT_H * TS) / 2, TS, "<", 0.6f, 0.8f, 1, 1);
+				text(936 - 12 - 8 - FONT_W * TS, y + (24 - FONT_H * TS) / 2, TS, ">", 0.6f, 0.8f, 1, 1);
+			}
+		}
+		text(24, 512, TS, msg[0] ? msg : in_game ? "X select   Arrows move / change   O or tap: resume" : "X select   Arrows move / change   O: back",
+			msg[0] ? 1 : 0.6f, msg[0] ? 0.9f : 0.65f, msg[0] ? 0.4f : 0.75f, 1);
 		gx_end();
 		gx_swap();
 	}
@@ -1017,6 +1067,10 @@ int main(void)
 	if (!game[0] || !file_exists(game))
 		strcpy(game, s_games[menu()].path);
 	ps1v_log("game: %s", game);
+	ps1v_log("clock: CPU %d MHz, GPU %d MHz (PSVshell profile PS1VITA01 can raise the CPU to 500)", scePowerGetArmClockFrequency(), scePowerGetGpuClockFrequency());
+	for (int i = 0; i < s_ng && !s_game_title[0]; i++)
+		if (!strcmp(s_games[i].path, game))
+			snprintf(s_game_title, sizeof(s_game_title), "%s", s_games[i].name);
 
 	ps1v_widescreen = s_wide = !file_exists(DATA "/4_3"); // (settings changed in the list apply here)
 	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
@@ -1043,7 +1097,7 @@ int main(void)
 	retro_get_system_av_info(&av);
 	s_rate = (int)(av.timing.sample_rate + 0.5);
 	ps1v_log("av: %ux%u fps %.3f rate %d", av.geometry.base_width, av.geometry.base_height, av.timing.fps, s_rate);
-	retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+	retro_set_controller_port_device(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1)); // (DualShock)
 
 	load_patch();
 
@@ -1129,7 +1183,8 @@ int main(void)
 				// automatic quality (rule: as many fps as possible, at most 60). Two slow half-seconds: first bilinear filtering
 				// goes off, then the resolution steps down (2x, 1.5x, 1x). Going back up is tried later, waiting longer each time it fails
 				static int slow, fast;
-				static uint64_t retry_bil, retry_up, up_at, calm;
+				static uint64_t retry_bil, retry_up, up_at, calm, bil_on_at;
+				static unsigned bil_wait = 3;
 				static unsigned up_wait = 20;
 				// slow because of the GPU only: the frame waits for it (frame time - core time over 3 ms). When the CPU alone is the
 				// limit, a lower picture wouldn't help
@@ -1150,13 +1205,23 @@ int main(void)
 				}
 				if (s_fixres || t < calm || t < s_gov_calm) // (the second after a change or the menu: its own hitch doesn't count)
 					slow = fast = 0;
-				else if (slow >= 2) {
+				else if (slow >= 1 && gxr_bilinear) {
+					// texture smoothing follows the scene: off at the first slow half-second (it costs nothing to switch, unlike
+					// the resolution), back on after 2 s at 60. A scene that slows down again at once waits longer for the next try
+					// (3 s, doubling up to 60 s); one that held 20 s starts again from 3 s
 					slow = 0;
-					if (gxr_bilinear) {
-						gxr_bilinear = 0;
-						retry_bil = t + 30000000;
-						ps1v_log("bilinear off (%.1f fps)", fps);
-					} else if (gxr_level < GXR_LEVELS - 1) {
+					gxr_bilinear = 0;
+					if (bil_on_at && t - bil_on_at < 5000000) {
+						if (bil_wait < 60) bil_wait *= 2;
+					} else if (!bil_on_at || t - bil_on_at > 20000000)
+						bil_wait = 3;
+					retry_bil = t + (uint64_t)bil_wait * 1000000;
+					bil_on_at = 0;
+					calm = t + 500000;
+					ps1v_log("bilinear off (%.1f fps, next try in %u s)", fps, bil_wait);
+				} else if (slow >= 2) {
+					slow = 0;
+					if (gxr_level < GXR_LEVELS - 1) {
 						if (up_at && t - up_at < 10000000 && up_wait < 600) up_wait *= 2; // the last step up didn't hold
 						gxr_set_level(gxr_level + 1);
 						calm = t + 1000000;
@@ -1171,6 +1236,8 @@ int main(void)
 						fast = 0;
 					} else if (s_bil_user && !gxr_bilinear && gxr_level == gxr_level_max && t >= retry_bil) {
 						gxr_bilinear = 1;
+						bil_on_at = t;
+						calm = t + 500000;
 						fast = 0;
 					}
 				}
@@ -1185,6 +1252,12 @@ int main(void)
 				ps1v_log("fps %.1f  %dx%d  scenes/frame %.1f splits/frame %.1f  ms/frame core %.2f (cmd %.2f flush %.2f) rest %.2f", nf * 1e6 / (double)(t - t0), s_fw, s_fh,
 					(double)s_scn / nf, (double)s_splits / nf, t_core / nf / 1000, gxr_t_cmd / nf / 1000, gxr_t_flush / nf / 1000,
 					((double)(t - t0) - t_core) / nf / 1000);
+				{ // the game's own frame rate (30 = it draws every other frame: a 60 fps patch that works doubles it)
+					extern unsigned gxr_game_frames;
+					static unsigned gf0;
+					ps1v_log("   game pictures %.1f/s", (gxr_game_frames - gf0) * 1e6 / (double)(t - t0));
+					gf0 = gxr_game_frames;
+				}
 				static unsigned gw0;
 				const unsigned gw = gx_gpu_wait_us();
 				ps1v_log("   video copy %.2f  audio wait %.2f  gpu wait %.2f  display begin %.2f end %.2f swap %.2f vram end %.2f (ms/frame)", t_vcb / nf / 1000, t_audio / nf / 1000,
