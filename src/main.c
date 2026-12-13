@@ -1149,6 +1149,18 @@ int main(void)
 			gxr_end_frame(&sp, &sc);
 			t_vend += sceKernelGetProcessTimeWide() - a;
 			s_splits += sp; s_scn += sc;
+			{ // 480-line modes held for half a second: the full width but 1x high (gpu_gxm.c, tall targets)
+				static int tall_n;
+				const int want = gxr_want_tall();
+				if (want != gxr_is_tall()) {
+					if (++tall_n >= 30) {
+						gxr_set_tall(want);
+						tall_n = 0;
+						s_gov_calm = sceKernelGetProcessTimeWide() + 1000000; // (the rebuild's own hitch is no slow frame)
+					}
+				} else
+					tall_n = 0;
+			}
 		}
 		frame++;
 		if ((frame & 63) == 0)

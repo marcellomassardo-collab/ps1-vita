@@ -29,8 +29,11 @@ int gxr_test_flat; // test: trivial fragment shader
 // automatic resolution: levels 3x, 2x, 1.5x, 1x; the VRAM render target of each level is made the first time it's used
 static const float k_scale[GXR_LEVELS] = { 2.0f, 1.5f, 1.25f, 1.0f }; // (2x at most: on the Vita GPU, targets wider than 2048 came out corrupted, measured at 2.5x and 3x)
 int gxr_level = 1, gxr_level_max = 1, gxr_start_level = -1; // current level, best level allowed
-static GxTex *s_rt[GXR_LEVELS];
-static GxTex s_rt_lin[GXR_LEVELS];
+// [1]: "tall" targets for the 480-line modes (Tekken 3's fights): the full width, but at most 1x high. 960 lines
+// at 2x went into a 544-line screen, and the GPU drew twice the pixels for nothing
+static GxTex *s_rt[2][GXR_LEVELS];
+static GxTex s_rt_lin[2][GXR_LEVELS];
+static int s_tall;
 static GxTex *s_vram;       // the scaled VRAM of the current level (render target + point-sampled texture)
 static int s_open;          // VRAM scene open
 static int s_splits, s_scenes_frame;
@@ -767,8 +770,9 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		dbg_cut++;
 		return;
 	}
-	// the draw-area test per pixel only for primitives that cross its edge (pixel centres: x + 0.5)
-	const int clip = minx + 0.5f < s_area[0] || miny + 0.5f < s_area[1] || maxx - 0.5f >= s_area[2] || maxy - 0.5f >= s_area[3];
+	// the draw-area test per pixel only for primitives that cross its edge (at 2x the pixel centres are
+	// x + 0.25 and x + 0.75, and PGXP edges are not whole: a polygon ending at 228.3 filled half of line 228)
+	const int clip = minx < s_area[0] || miny < s_area[1] || maxx > s_area[2] || maxy > s_area[3];
 	for (int p = 0; p < np; p++) {
 		float cfg[4];
 		switch (passes[p][2]) {
@@ -912,20 +916,22 @@ static void blit(const SceGxmTexture *src, int dx, int dy, int w, int h, float u
 // ------------------------------------------------------------------ init
 static GxTex *level_rt(int l)
 {
-	if (!s_rt[l]) {
-		GxTex *t = gx_tex((int)(1024 * k_scale[l]), (int)(512 * k_scale[l]), GX_RGBA8 | GX_CDRAM, 0, 48 + l);
+	const int T = s_tall && k_scale[l] > 1.0f;
+	if (!s_rt[T][l]) {
+		const int w = (int)(1024 * k_scale[l]), h = T ? 512 : (int)(512 * k_scale[l]);
+		GxTex *t = gx_tex(w, h, GX_RGBA8 | GX_CDRAM, 0, 48 + 4 * T + l);
 		if (!t) {
-			RSTV_LOG("gxr: VRAM render target %dx%d FAILED", (int)(1024 * k_scale[l]), (int)(512 * k_scale[l]));
+			RSTV_LOG("gxr: VRAM render target %dx%d FAILED", w, h);
 			return NULL;
 		}
 		gx_tex_repeat(t);
-		s_rt_lin[l] = *t;
-		gx_tex_filter(&s_rt_lin[l], 1);
-		sceGxmTextureSetUAddrMode(&s_rt_lin[l].tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-		sceGxmTextureSetVAddrMode(&s_rt_lin[l].tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-		s_rt[l] = t;
+		s_rt_lin[T][l] = *t;
+		gx_tex_filter(&s_rt_lin[T][l], 1);
+		sceGxmTextureSetUAddrMode(&s_rt_lin[T][l].tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+		sceGxmTextureSetVAddrMode(&s_rt_lin[T][l].tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+		s_rt[T][l] = t;
 	}
-	return s_rt[l];
+	return s_rt[T][l];
 }
 
 static int init_gpu_side(void)
@@ -1134,7 +1140,7 @@ static void readback(int x0, int y0, int w, int h)
 			lut[1][i] = v << 5;
 			lut[2][i] = v << 10;
 		}
-	const float S = k_scale[gxr_level];
+	const float S = s_vram->w / 1024.0f, SY = s_vram->h / 512.0f; // (columns, rows: tall targets are 1x high)
 	const uint32_t *src = (const uint32_t *)s_vram->data;
 	const int sw = s_vram->stride / 4;
 	// whole blocks (the rest of a block is up to date too afterwards). The scaled VRAM is GPU memory the CPU reads
@@ -1152,7 +1158,7 @@ static void readback(int x0, int y0, int w, int h)
 		for (int x = b0 * 32; x < b1 * 32 + 32; x++)
 			xi[x] = (uint16_t)((int)((x + 0.5f) * S) - p0);
 		for (int y = by * 32; y < by * 32 + 32; y++) {
-			sceDmacMemcpy(rowbuf, src + (int)((y + 0.5f) * S) * sw + p0, (p1 - p0) * 4);
+			sceDmacMemcpy(rowbuf, src + (int)((y + 0.5f) * SY) * sw + p0, (p1 - p0) * 4);
 			for (int bx = b0; bx <= b1; bx++) {
 				if (!(need[by] >> bx & 1))
 					continue;
@@ -1385,7 +1391,7 @@ int gxr_display(const GxTex **tex, float *sx, float *sy, float *w, float *h, flo
 {
 	if (!s_hw_frame || !s_disp.valid || !s_vram)
 		return 0;
-	*tex = &s_rt_lin[gxr_level];
+	*tex = &s_rt_lin[s_tall && k_scale[gxr_level] > 1.0f][gxr_level];
 	*sx = (float)s_disp.sx; *sy = (float)s_disp.sy;
 	*w = (float)s_disp.w; *h = (float)s_disp.h;
 	*ox = (float)s_disp.x; *oy = (float)s_disp.y;
@@ -1421,6 +1427,7 @@ void gxr_state_reload(void)
 	s_nd = 0;
 }
 
+static void rebuild_on(GxTex *n, int l);
 // change of resolution level (between frames)
 int gxr_set_level(int l)
 {
@@ -1431,6 +1438,26 @@ int gxr_set_level(int l)
 	GxTex *n = level_rt(l);
 	if (!n)
 		return gxr_level;
+	rebuild_on(n, l);
+	return l;
+}
+
+// the 480-line modes on the tall targets (between frames; the main loop asks when the display has changed for a while)
+int gxr_want_tall(void) { return s_disp.valid && s_disp.vres > 256; }
+int gxr_is_tall(void) { return s_tall; }
+void gxr_set_tall(int tall)
+{
+	if (!s_vram || tall == s_tall)
+		return;
+	const int old = s_tall;
+	s_tall = tall;
+	GxTex *n = level_rt(gxr_level);
+	if (!n) { s_tall = old; return; }
+	if (n != s_vram) rebuild_on(n, gxr_level);
+}
+
+static void rebuild_on(GxTex *n, int l)
+{
 	scene_close();
 	s_nd = 0;
 	// the new target is rebuilt from gpulib's exact 1x copy, never by scaling the old one: a scaled copy
@@ -1442,5 +1469,4 @@ int gxr_set_level(int l)
 	scene_close();
 	s_nd = 0;
 	RSTV_LOG("gxr: resolution %.2fx (%dx%d)", k_scale[l], n->w, n->h);
-	return l;
 }
