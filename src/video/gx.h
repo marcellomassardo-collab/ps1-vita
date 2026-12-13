@@ -44,7 +44,7 @@ enum { GX_RGBA8, GX_L8 };
 #define GX_CDRAM 0x100 // add to fmt to place the texture in CDRAM (video memory)
 #define GX_NOCLEAR 0x200 // add to fmt: no CPU clear (ADR-220: a 2048x512 plane took ~20 ms to clear in GPU memory; the
                           // owner draws every texel it reads first)
-enum { GX_BLEND_NONE, GX_BLEND_ALPHA, GX_BLEND_PREMUL, GX_BLEND_ADD, GX_BLEND_PSX_HALF, GX_BLEND_PSX_ADD, GX_BLEND_PSX_SUB }; // PREMUL: premultiplied alpha (src + dst * (1 - a)); ADD: src + dst
+enum { GX_BLEND_NONE, GX_BLEND_ALPHA, GX_BLEND_PREMUL, GX_BLEND_ADD, GX_BLEND_PSX_HALF, GX_BLEND_PSX_ADD, GX_BLEND_PSX_SUB, GX_BLEND_PSX_MASK }; // PREMUL: premultiplied alpha (src + dst * (1 - a)); ADD: src + dst
 
 int gx_init(int vsync);
 void gx_cache_version(const char *version); // (ADR-246: another app version empties the shader cache)

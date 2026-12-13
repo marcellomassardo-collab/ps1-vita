@@ -42,8 +42,8 @@ static int font_draw(unsigned char *px, int stride)
 	scePvfSetEmboldenRate(f, 0.6f);
 	for (int ch = 33; ch < 127; ch++) {
 		ScePvfCharInfo ci;
-		for (float sz = 13.0f; sz >= 8.0f; sz -= 0.5f) { // smaller for the wide letters (M, W): one cell each
-			scePvfSetCharSize(f, sz, sz);
+		for (float sz = 13.0f; sz >= 7.0f; sz -= 0.5f) { // narrower for the wide letters (M, W): one cell each, same height
+			scePvfSetCharSize(f, sz, 13.0f);
 			if (scePvfGetCharInfo(f, ch, &ci) == 0 && ci.glyphMetrics.width64 <= (FCW - 1) * 64) break;
 		} // (bitmapWidth/Left come back 0 here: the glyph metrics instead)
 		ScePvfUserImageBufferRec ib;
@@ -1133,6 +1133,14 @@ int main(void)
 				(void)gpu_ms;
 				slow = fps < 57.5 && wait_ms > 3.0 && core_ms < 13.0 && gxr_hw_frame() ? slow + 1 : 0;
 				fast = fps >= 59.0 ? fast + 1 : 0;
+				{ // a half-second with programs compiled (first use of a shader variant, often right after loading): its hitch isn't the GPU
+					extern unsigned gxr_compile_us;
+					static unsigned comp_h;
+					if (gxr_compile_us != comp_h) {
+						comp_h = gxr_compile_us;
+						slow = fast = 0;
+					}
+				}
 				if (s_fixres || t < calm || t < s_gov_calm) // (the second after a change or the menu: its own hitch doesn't count)
 					slow = fast = 0;
 				else if (slow >= 2) {

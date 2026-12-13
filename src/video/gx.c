@@ -604,6 +604,13 @@ GxProg *gx_prog_bin(const void *vgp, const void *fgp, const GxAttr *attrs, int n
 			: blend == GX_BLEND_PSX_ADD ? SCE_GXM_BLEND_FACTOR_SRC_ALPHA : SCE_GXM_BLEND_FACTOR_ONE;
 		bi.colorFunc = blend == GX_BLEND_PSX_SUB ? SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT : SCE_GXM_BLEND_FUNC_ADD;
 	}
+	// the mask bit alone (alpha written as it is, colour left): after a semi-transparent pass, which can't write it
+	if (blend == GX_BLEND_PSX_MASK) {
+		bi.colorMask = SCE_GXM_COLOR_MASK_A;
+		bi.colorSrc = SCE_GXM_BLEND_FACTOR_ONE;
+		bi.colorDst = SCE_GXM_BLEND_FACTOR_ZERO;
+		bi.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
+	}
 	r = sceGxmShaderPatcherCreateFragmentProgram(s_patcher, fid, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE,
 		blend != GX_BLEND_NONE ? &bi : NULL, vg, &g->fp);
 	if (r < 0) {
