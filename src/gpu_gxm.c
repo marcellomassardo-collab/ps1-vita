@@ -226,16 +226,17 @@ typedef struct {
 	uint16_t win[4]; // texture window mask x, y, offset x, y (texels); 36 bytes a vertex
 } GV;
 
-enum { B_NONE, B_HALF, B_ADD, B_SUB };
+enum { B_NONE, B_HALF, B_ADD, B_SUB, B_MASK };
 typedef struct {
 	GxProg *p;
 	GxParam vram, area, cfg;
 	int failed;
 } PrimProg;
-static PrimProg s_pp[4][3][4][2][3][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask][bilinear: 0 no, 1 bilinear, 2 anisotropic]
+static PrimProg s_pp[4][3][5][2][3][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask][bilinear: 0 no, 1 bilinear, 2 anisotropic]
 static GxProg *s_blit;
 static GxParam s_blit_src, s_blit_cfg;
 
+unsigned gxr_compile_us; // time spent compiling programs (the first use of each variant: a hitch the governor ignores)
 static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int bil)
 {
 	PrimProg *pp = &s_pp[kind][filt][blend][clip][win][bil];
@@ -251,10 +252,12 @@ static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int
 		int na = 3; // (the attributes a variant doesn't read are dropped by the compiler)
 		if (kind) a[na++] = (GxAttr){ "tp", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 20 };
 		if (win) a[na++] = (GxAttr){ "win", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 28 };
-		static const int bl[4] = { GX_BLEND_NONE, GX_BLEND_PSX_HALF, GX_BLEND_PSX_ADD, GX_BLEND_PSX_SUB };
+		static const int bl[5] = { GX_BLEND_NONE, GX_BLEND_PSX_HALF, GX_BLEND_PSX_ADD, GX_BLEND_PSX_SUB, GX_BLEND_PSX_MASK };
 		if (pp->failed)
 			return NULL;
+		const uint64_t c0 = sceKernelGetProcessTimeWide();
 		pp->p = gx_prog(vsrc, src, a, na, sizeof(GV), bl[blend]);
+		gxr_compile_us += (unsigned)(sceKernelGetProcessTimeWide() - c0);
 		if (!pp->p) {
 			RSTV_LOG("gxr: program %d/%d/%d/%d/%d/%d FAILED", kind, filt, blend, clip, win, bil);
 			pp->failed = 1;
@@ -532,7 +535,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		tex_hazard(depth == 3 ? 2 : depth, (int)tpx, (int)tpy, (int)clx, (int)cly, umin, umax, vmin, vmax);
 	}
 	// passes: opaque; semi: one blended pass, or (mode 2, subtract, textured) opaque texels then semi texels
-	int passes[2][3], np = 0; // filt, blend, cfg set
+	int passes[3][3], np = 0; // filt, blend, cfg set
 	if (!semi) {
 		passes[np][0] = 0; passes[np][1] = B_NONE; passes[np][2] = 0; np++;
 	} else if (mode == 2) {
@@ -541,6 +544,10 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	} else {
 		passes[np][0] = 0; passes[np][1] = mode == 0 ? B_HALF : B_ADD; passes[np][2] = mode == 0 ? 1 : mode == 1 ? 3 : 4; np++;
 	}
+	// a semi-transparent pixel takes the texel's bit 15 (or the forced one) like any other: the blended pass leaves the
+	// alpha channel alone, so a second pass writes it. Without it the bit of whatever was there before stayed, and a
+	// game drawing its last frame back over the new one (Ghost in the Shell) turned it into noise
+	if (semi) { passes[np][0] = mode == 2 && tex ? 2 : 0; passes[np][1] = B_MASK; passes[np][2] = 0; np++; }
 	float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
 	for (int i = 0; i < n; i++) {
 		if (pv[i].x < minx) minx = pv[i].x;
