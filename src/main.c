@@ -991,6 +991,7 @@ int main(void)
 	s_show_fps = !file_exists(DATA "/nofps");
 	s_no60 = file_exists(DATA "/no60");
 	if (file_exists(DATA "/nopgxp")) gxr_pgxp = 0;
+	{ extern int gxr_tcache; if (file_exists(DATA "/notc")) gxr_tcache = 0; }
 	{ extern int ps1v_pgxp_mem; if (file_exists(DATA "/nopmem")) ps1v_pgxp_mem = 0; }
 	s_fixres = file_exists(DATA "/fixres");
 	if (file_exists(DATA "/nobil")) gxr_bilinear = 0;
@@ -1117,6 +1118,11 @@ int main(void)
 				const unsigned gw = gx_gpu_wait_us();
 				const double gpu_ms = frame > f1 ? (gw - gw_h) / 1000.0 / (frame - f1) : 0;
 				gw_h = gw;
+				// (the core's time includes waits for the GPU's VRAM scenes, for readbacks: GPU time, taken out below)
+				static unsigned ow_h;
+				const unsigned ow = gx_off_wait_us();
+				const double off_ms = frame > f1 ? (ow - ow_h) / 1000.0 / (frame - f1) : 0;
+				ow_h = ow;
 				t_core_h = 0;
 				if (s_show_fps) snprintf(s_osd_fps, sizeof(s_osd_fps), "%.0f", fps);
 				t1 = t; f1 = frame;
@@ -1127,11 +1133,12 @@ int main(void)
 				static unsigned up_wait = 20;
 				// slow because of the GPU only: the frame waits for it (frame time - core time over 3 ms). When the CPU alone is the
 				// limit, a lower picture wouldn't help
-				const double wait_ms = 1000.0 / (fps > 1 ? fps : 1) - core_ms;
-				// GPU-bound: the core is light (under 13 ms) and the frame still slow. A heavy core (videos, CPU-bound games)
+				const double core_cpu = core_ms - off_ms;
+				const double wait_ms = 1000.0 / (fps > 1 ? fps : 1) - core_cpu;
+				// GPU-bound: the core is light (under 14.5 ms; GitS sits at 13.7 with the texture cache) and the frame still slow. A heavy core (videos, CPU-bound games)
 				// misses vblanks on its own: a lower picture wouldn't help there
 				(void)gpu_ms;
-				slow = fps < 57.5 && wait_ms > 3.0 && core_ms < 13.0 && gxr_hw_frame() ? slow + 1 : 0;
+				slow = fps < 57.5 && wait_ms > 3.0 && core_cpu < 14.5 && gxr_hw_frame() ? slow + 1 : 0;
 				fast = fps >= 59.0 ? fast + 1 : 0;
 				{ // a half-second with programs compiled (first use of a shader variant, often right after loading): its hitch isn't the GPU
 					extern unsigned gxr_compile_us;

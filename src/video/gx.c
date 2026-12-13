@@ -814,11 +814,17 @@ void gx_dump_front(const char *path)
 
 // waits until the GPU has finished the last offscreen scene (and all before it). Not sceGxmFinish: that one waits for
 // the display queue too, up to a vblank (a read back of the VRAM every frame in MediEvil's videos: 17 ms a frame)
+static unsigned s_off_wait_us; // (time the CPU waited in gx_wait_offscreen: GPU time inside the core's frame)
 void gx_wait_offscreen(void)
 {
+	if (*(volatile uint32_t *)(s_notif + 1) == s_off_count)
+		return;
+	const uint32_t t0 = sceKernelGetProcessTimeLow();
 	while (*(volatile uint32_t *)(s_notif + 1) != s_off_count)
 		sceKernelDelayThread(20);
+	s_off_wait_us += sceKernelGetProcessTimeLow() - t0;
 }
+unsigned gx_off_wait_us(void) { return s_off_wait_us; }
 
 void gx_finish(void)
 {
@@ -850,6 +856,13 @@ void gx_set4(GxParam u, const float *v)
 	if (u.p && buf)
 		sceGxmSetUniformDataF(buf, u.p, 0, 4, v);
 }
+
+// GPU-readable memory the CPU writes (uncached), for textures made outside gx_tex
+void *gx_gpu_mem(unsigned size) { return gpu_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, SCE_GXM_MEMORY_ATTRIB_READ, NULL); }
+// offscreen scenes (the PS1 VRAM): the number the scene being recorded will signal, and the last one the GPU finished.
+// (not the display frames: a VRAM scene can stay open across a swap, and its draws run after that frame is shown)
+unsigned gx_frame_next(void) { return s_off_count + 1; }
+unsigned gx_frame_done(void) { return s_notif[1]; }
 
 void gx_set_tex(GxParam sampler, const GxTex *t)
 {

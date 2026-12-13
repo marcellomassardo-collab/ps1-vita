@@ -76,7 +76,7 @@ static const char *vs_prim_body =
 	"#endif\n"
 	"}\n";
 
-// KIND: 0 no texture, 1 4-bit, 2 8-bit, 3 15-bit. FILT: 0 all texels, 1 only opaque ones (bit 15 clear), 2 only semi ones.
+// KIND: 0 no texture, 1 4-bit, 2 8-bit, 3 15-bit, 4 4-bit decoded (texture cache). FILT: 0 all texels, 1 only opaque ones (bit 15 clear), 2 only semi ones.
 // cfg: x alpha out for semi pixels (<0: opaque program, alpha = mask bit), y alpha out for opaque texels, z colour scale of
 // semi pixels (0.25 = mode 3), w force mask bit (E6)
 static const char *fs_prim_body =
@@ -124,6 +124,12 @@ static const char *fs_prim_body =
 	"  SPLIT(w16)\n"
 	"  float idx = uv.x - qx * 2.0 < 0.5 ? (lo.x + hi.x * 16.0) + lo.y * 32.0 : hi.y + (lo.z + hi.z * 4.0) * 4.0 + abit * 128.0;\n"
 	"  float4 t = fetch(vram, float2(vTp.z + idx, vTp.w));\n"
+	"#elif KIND == 4\n"
+	// 4-bit, decoded by the CPU (the palette colours as VRAM words, 256 x 256, in place of the VRAM). The texel picked
+	// with comparisons, like the VRAM decode: plain uv (or min()/floor() arithmetic) garbled FF9's menu text
+	"  float qx = floor(uv.x * 0.25); float sub = uv.x - qx * 4.0;\n"
+	"  float ux = qx * 4.0 + (sub < 1.5 ? (sub < 0.5 ? 0.0 : 1.0) : (sub < 2.5 ? 2.0 : 3.0));\n"
+	"  float4 t = tex2D(vram, (float2(ux, floor(uv.y + 0.5)) + 0.5) * (1.0 / 256.0));\n" // (repeat: the page wraps, as u and v do)
 	"#else\n"
 	"  float4 t = fetch(vram, vTp.xy + uv);\n"
 	"#endif\n"
@@ -232,7 +238,7 @@ typedef struct {
 	GxParam vram, area, cfg;
 	int failed;
 } PrimProg;
-static PrimProg s_pp[4][3][5][2][3][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask][bilinear: 0 no, 1 bilinear, 2 anisotropic]
+static PrimProg s_pp[5][3][5][2][3][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask][bilinear: 0 no, 1 bilinear, 2 anisotropic]
 static GxProg *s_blit;
 static GxParam s_blit_src, s_blit_cfg;
 
@@ -278,12 +284,19 @@ static struct {
 	int kind, filt, blend, clip, win, bil;
 	float cfg[4];
 	int area[4];
+	const GxTex *ctex; // kind 4: the decoded texture
 } s_cur;
+static const GxTex *s_next_ctex; // (the decoded texture of the next primitive, kind 4)
+
+static const PrimProg *s_last_pp; // (the program and uniforms of the last draw in this scene: a change of decoded
+static float s_last_cfg[4];       //  texture alone needs only the texture and the draw)
+static int s_last_area[4];
 
 static void scene_open(void)
 {
 	if (s_open)
 		return;
+	s_last_pp = NULL;
 	gx_begin(s_vram);
 	s_open = 1;
 	s_scenes_frame++;
@@ -298,11 +311,16 @@ static void batch_flush(void)
 	if (v) {
 		memcpy(v, s_v, s_nv * sizeof(GV));
 		scene_open();
-		gx_use(pp->p);
-		const float ar[4] = { (float)s_cur.area[0], (float)s_cur.area[1], (float)s_cur.area[2], (float)s_cur.area[3] };
-		gx_set4(pp->area, ar);
-		gx_set4(pp->cfg, s_cur.cfg);
-		gx_set_tex(pp->vram, s_vram);
+		if (pp != s_last_pp || memcmp(s_last_cfg, s_cur.cfg, sizeof(s_last_cfg)) || memcmp(s_last_area, s_cur.area, sizeof(s_last_area))) {
+			gx_use(pp->p);
+			const float ar[4] = { (float)s_cur.area[0], (float)s_cur.area[1], (float)s_cur.area[2], (float)s_cur.area[3] };
+			gx_set4(pp->area, ar);
+			gx_set4(pp->cfg, s_cur.cfg);
+			s_last_pp = pp;
+			memcpy(s_last_cfg, s_cur.cfg, sizeof(s_last_cfg));
+			memcpy(s_last_area, s_cur.area, sizeof(s_last_area));
+		}
+		gx_set_tex(pp->vram, s_cur.kind == 4 ? s_cur.ctex : s_vram);
 		gx_draw(SCE_GXM_PRIMITIVE_TRIANGLES, v, gx_seq_indices(s_nv), s_nv);
 		dbg_draws++;
 		dbg_v[s_cur.clip][s_cur.win] += s_nv;
@@ -314,7 +332,7 @@ static void batch_flush(void)
 // the batch state a primitive needs; flushes on a change
 static void batch_state(int kind, int filt, int blend, int clip, int win, int bil, const float *cfg, const int *area)
 {
-	if (s_nv && (s_cur.kind != kind || s_cur.filt != filt || s_cur.blend != blend || s_cur.clip != clip || s_cur.win != win || s_cur.bil != bil
+	if (s_nv && ((kind == 4 && s_cur.ctex != s_next_ctex) || s_cur.kind != kind || s_cur.filt != filt || s_cur.blend != blend || s_cur.clip != clip || s_cur.win != win || s_cur.bil != bil
 			|| memcmp(s_cur.cfg, cfg, sizeof(s_cur.cfg)) || (clip && memcmp(s_cur.area, area, sizeof(s_cur.area)))))
 		batch_flush();
 	s_cur.clip = clip;
@@ -323,6 +341,7 @@ static void batch_state(int kind, int filt, int blend, int clip, int win, int bi
 	if (s_nv + 6 > MAXV)
 		batch_flush();
 	s_cur.kind = kind;
+	s_cur.ctex = s_next_ctex;
 	s_cur.filt = filt;
 	s_cur.blend = blend;
 	memcpy(s_cur.cfg, cfg, sizeof(s_cur.cfg));
@@ -382,6 +401,7 @@ static void dirty_add(int x0, int y0, int x1, int y1)
 
 // 32x32 blocks drawn by the GPU since gpulib's copy was last brought up to date (uploads and fills are in both copies)
 static uint32_t s_gpu_blk[16]; // row = 16 blocks of 32 lines, bit = 32 blocks of 32 columns
+static uint32_t s_gen[16][32], s_gen_now = 1; // (texture cache: see below)
 static void gpu_mark(int x0, int y0, int x1, int y1)
 {
 	if (x0 < 0) x0 = 0;
@@ -392,8 +412,168 @@ static void gpu_mark(int x0, int y0, int x1, int y1)
 		return;
 	const int bx0 = x0 >> 5, bx1 = (x1 - 1) >> 5;
 	const uint32_t bits = (bx1 - bx0 == 31) ? 0xffffffffu : (((1u << (bx1 - bx0 + 1)) - 1) << bx0);
-	for (int by = y0 >> 5; by <= (y1 - 1) >> 5; by++)
+	int bumped = 0;
+	for (int by = y0 >> 5; by <= (y1 - 1) >> 5; by++) {
+		const uint32_t nb = bits & ~s_gpu_blk[by]; // (blocks already marked: no decoded texture can use them anyway)
+		if (nb) {
+			if (!bumped) { s_gen_now++; bumped = 1; }
+			for (int bx = bx0; bx <= bx1; bx++)
+				if (nb >> bx & 1)
+					s_gen[by][bx] = s_gen_now;
+		}
 		s_gpu_blk[by] |= bits;
+	}
+}
+
+// ------------------------------------------------------------------ decoded texture cache
+// 4/8-bit textures cost most of the GPU time of a 2D screen: the shader split the VRAM word into the index and read the
+// palette, per pixel (4 times with bilinear). The CPU decodes a page + palette once from gpulib's VRAM copy into 16-bit
+// palette colours, and the shader reads that. Only while gpulib's copy is right there (no GPU drawing on those blocks)
+// and nothing wrote them since: else the old way. Writes are tracked per 32x32 block with a generation number
+static void gen_bump(int x0, int y0, int x1, int y1)
+{
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > 1024) x1 = 1024;
+	if (y1 > 512) y1 = 512;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	s_gen_now++;
+	for (int by = y0 >> 5; by <= (y1 - 1) >> 5; by++)
+		for (int bx = x0 >> 5; bx <= (x1 - 1) >> 5; bx++)
+			s_gen[by][bx] = s_gen_now;
+}
+static void gen_bump_wrap(int x, int y, int w, int h) // (a rectangle that may wrap at the right/bottom edges)
+{
+	for (int py = 0; py < 2; py++)
+		for (int px = 0; px < 2; px++)
+			gen_bump(px ? 0 : x, py ? 0 : y, px ? x + w - 1024 : x + w, py ? y + h - 512 : y + h);
+}
+
+int gxr_tcache = 1; // (flag file notc: off)
+#define TC_N 96
+// (one 2048 x 3072 atlas instead, to keep batches whole: stripes at the page edges and slower; 4096 wide: black)
+typedef struct { uint32_t key, stamp, checked, used; GxTex t; } TcEnt;
+static TcEnt s_tc[TC_N];
+static uint32_t s_tc_key[TC_N]; // (the keys alone, for a quick search; ~0 = empty)
+static uint8_t s_tc_hint[256];  // (the slot a key hashed here was last found in)
+static int s_tc_state; // 0 not made, 1 ready, -1 no memory
+static unsigned dbg_tc_hit, dbg_tc_dec, dbg_tc_no;
+// the blocks of [x0, x0+w) x [y0, y0+h) (x wraps) unchanged since stamp and right in gpulib's copy
+static int tc_region_ok(int x0, int y0, int w, int h, uint32_t stamp)
+{
+	for (int by = y0 >> 5; by <= (y0 + h - 1) >> 5; by++)
+		for (int x = x0; x < x0 + w; x = (x | 31) + 1) {
+			const int bx = (x & 1023) >> 5;
+			if ((s_gpu_blk[by] >> bx & 1) || s_gen[by][bx] > stamp)
+				return 0;
+		}
+	return 1;
+}
+static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
+{
+	if (s_tc_state <= 0) {
+		if (s_tc_state < 0 || !gpu.vram)
+			return NULL;
+		uint8_t *m = (uint8_t *)gx_gpu_mem(TC_N * 256 * 256 * 2);
+		if (!m) {
+			s_tc_state = -1;
+			RSTV_LOG("gxr: texture cache: no memory");
+			return NULL;
+		}
+		for (int i = 0; i < TC_N; i++) {
+			TcEnt *e = &s_tc[i];
+			memset(e, 0, sizeof(*e));
+			e->key = s_tc_key[i] = ~0u;
+			e->t.data = m + i * 256 * 256 * 2;
+			e->t.w = e->t.h = 256;
+			e->t.stride = 512;
+			e->t.bpp = 16;
+			sceGxmTextureInitLinear(&e->t.tex, e->t.data, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, 256, 256, 0);
+			sceGxmTextureSetMinFilter(&e->t.tex, SCE_GXM_TEXTURE_FILTER_POINT);
+			sceGxmTextureSetMagFilter(&e->t.tex, SCE_GXM_TEXTURE_FILTER_POINT);
+		}
+		s_tc_state = 1;
+	}
+	const uint32_t key = (uint32_t)depth << 20 | (tpage & 31) << 15 | (uint32_t)(clx >> 4) << 9 | (uint32_t)cly;
+	const int px = (tpage & 15) * 64, py = ((tpage >> 4) & 1) * 256, pw = depth ? 128 : 64, cw = depth ? 256 : 16;
+	const unsigned now = gx_frame_next(), done = gx_frame_done();
+	const unsigned h = (key ^ (key >> 8) ^ (key >> 16)) & 255;
+	TcEnt *e = s_tc_key[s_tc_hint[h]] == key ? &s_tc[s_tc_hint[h]] : NULL;
+	if (!e)
+		for (int i = 0; i < TC_N; i++)
+			if (s_tc_key[i] == key) {
+				e = &s_tc[i];
+				s_tc_hint[h] = (uint8_t)i;
+				break;
+			}
+	if (e) {
+		if (e->checked == s_gen_now || (tc_region_ok(px, py, pw, 256, e->stamp) && tc_region_ok(clx, cly, cw, 1, e->stamp))) {
+			e->checked = s_gen_now;
+			e->used = now;
+			dbg_tc_hit++;
+			return &e->t;
+		}
+		e->key = s_tc_key[e - s_tc] = ~0u; // (stale)
+		e = NULL; // another slot: the GPU may still read this one, or hold its old texels in its texture cache
+	}
+	// pages rewritten all the time (sprite animation: Mega Man X4 decoded 11 pages a frame, 23 fps): the old way for a while.
+	// Decodes per page, halved every 30 VRAM scenes (about half a second; no clock read: this runs for every primitive)
+	static uint8_t churn[32];
+	static unsigned churn_t;
+	if (now - churn_t >= 30) {
+		churn_t = now;
+		for (int i = 0; i < 32; i++)
+			churn[i] >>= 1;
+	}
+	if (churn[tpage & 31] >= 6) {
+		dbg_tc_no++;
+		return NULL;
+	}
+	if (!tc_region_ok(px, py, pw, 256, s_gen_now) || !tc_region_ok(clx, cly, cw, 1, s_gen_now)) {
+		dbg_tc_no++;
+		return NULL; // (drawn by the GPU: gpulib's copy is out of date there)
+	}
+	if (!e) { // the least recently used slot the GPU is done with
+		for (int i = 0; i < TC_N; i++)
+			if (done >= s_tc[i].used && (!e || s_tc[i].used < e->used))
+				e = &s_tc[i];
+		if (!e) {
+			dbg_tc_no++;
+			return NULL;
+		}
+		s_tc_hint[h] = (uint8_t)(e - s_tc);
+	}
+	uint16_t pal[256];
+	const uint16_t *cl = gpu.vram + cly * 1024;
+	for (int i = 0; i < cw; i++)
+		pal[i] = cl[(clx + i) & 1023];
+	static uint16_t row[256];
+	for (int y = 0; y < 256; y++) {
+		const uint16_t *src = gpu.vram + (py + y) * 1024;
+		if (!depth)
+			for (int i = 0; i < 64; i++) {
+				const uint16_t w = src[(px + i) & 1023];
+				row[i * 4] = pal[w & 15];
+				row[i * 4 + 1] = pal[(w >> 4) & 15];
+				row[i * 4 + 2] = pal[(w >> 8) & 15];
+				row[i * 4 + 3] = pal[w >> 12];
+			}
+		else
+			for (int i = 0; i < 128; i++) {
+				const uint16_t w = src[(px + i) & 1023];
+				row[i * 2] = pal[w & 255];
+				row[i * 2 + 1] = pal[w >> 8];
+			}
+		memcpy(e->t.data + y * 512, row, 512);
+	}
+	if (churn[tpage & 31] < 255)
+		churn[tpage & 31]++;
+	e->key = s_tc_key[e - s_tc] = key;
+	e->stamp = e->checked = s_gen_now;
+	e->used = now;
+	dbg_tc_dec++;
+	return &e->t;
 }
 
 // a read of [x0,x1) x [y0,y1) (VRAM wraps around): ends the scene when it was written in this scene
@@ -502,10 +682,13 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		return;
 	}
 	const int depth = (tpage >> 7) & 3;
-	const int kind = tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	const int mode = (tpage >> 5) & 3;
 	const uint16_t tpx = (uint16_t)((tpage & 15) * 64), tpy = (uint16_t)(((tpage >> 4) & 1) * 256);
 	const uint16_t clx = (uint16_t)((clut & 63) * 16), cly = (uint16_t)((clut >> 6) & 511);
+	// (4-bit only: 8-bit decoded textures left black dots in Crash 2's warp room portal, cause not found)
+	const GxTex *ct = tex && depth == 0 && gxr_tcache ? tc_get(depth, tpage, clx, cly) : NULL;
+	s_next_ctex = ct;
+	const int kind = ct ? 4 : tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	uint16_t win[4] = { 0, 0, 0, 0 };
 	int winmode = 0;
 	if (tex && (s_win & 0x3ff)) {
@@ -524,7 +707,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		win[2] = (uint16_t)((ox & mx) * 8);
 		win[3] = (uint16_t)((oy & my) * 8);
 	}
-	if (tex) {
+	if (tex && !ct) { // (a decoded texture is a copy: drawing over its VRAM in this scene doesn't matter)
 		int umin = 255, umax = 0, vmin = 255, vmax = 0;
 		for (int i = 0; i < n; i++) {
 			if (pv[i].u < umin) umin = pv[i].u;
@@ -667,6 +850,7 @@ static void draw_fill(int x, int y, int w, int h, uint32_t col)
 				g->col = col;
 			}
 			dirty_add(x0, y0, x1, y1);
+			gen_bump(x0, y0, x1, y1);
 			if (gpu.vram) { // (gpulib's copy too: no read back needed for filled areas)
 				const uint16_t c15 = (uint16_t)(((col >> 3) & 31) | ((col >> 11) & 31) << 5 | ((col >> 19) & 31) << 10);
 				for (int yy = y0; yy < y1; yy++) {
@@ -692,6 +876,7 @@ static void blit(const SceGxmTexture *src, int dx, int dy, int w, int h, float u
 	memcpy(v, d, sizeof(d));
 	scene_open();
 	gx_use(s_blit);
+	s_last_pp = NULL;
 	const float cfg[4] = { s_blit_snap ? 1024.0f : 0.0f, 512.0f, 0, (float)mask };
 	gx_set4(s_blit_cfg, cfg);
 	if (s_blit_src.p)
@@ -820,6 +1005,7 @@ void renderer_update_caches(int x, int y, int w, int h, int state_changed)
 	(void)state_changed;
 	if (!init_gpu_side() || !gpu.vram)
 		return;
+	gen_bump_wrap(x, y, w, h); // (gpulib's copy changed there)
 	if (vid_skip(x, y, w, h))
 		return;
 	for (int py = 0; py < 2; py++)
@@ -853,7 +1039,27 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h, int msb)
 	if (w <= 0 || h <= 0)
 		return;
 	hazard(sx, sy, sx + w, sy + h);
-	gpu_mark(dx, dy, dx + w, dy + h);
+	// a source gpulib's copy has right (nothing drawn there by the GPU): the copy is made there too, so the destination stays
+	// right in it (the texture cache can decode it; games move their textures around with copies)
+	int src_ok = gpu.vram != NULL;
+	for (int by = dy >> 5; src_ok && by <= (dy + h - 1) >> 5; by++) // (into blocks the GPU draws on anyway: no use, and slow)
+		for (int x = dx; x < dx + w; x = (x | 31) + 1)
+			if (s_gpu_blk[by] >> (x >> 5) & 1) { src_ok = 0; break; }
+	for (int by = sy >> 5; src_ok && by <= (sy + h - 1) >> 5; by++)
+		for (int x = sx; x < sx + w; x = (x | 31) + 1)
+			if (s_gpu_blk[by & 15] >> ((x & 1023) >> 5) & 1) { src_ok = 0; break; }
+	if (src_ok) {
+		static uint16_t line[1024];
+		const uint16_t m = msb ? 0x8000 : 0;
+		for (int y = 0; y < h; y++) {
+			const uint16_t *src = gpu.vram + ((sy + y) & 511) * 1024;
+			for (int x = 0; x < w; x++)
+				line[x] = src[(sx + x) & 1023] | m;
+			memcpy(gpu.vram + (dy + y) * 1024 + dx, line, w * 2);
+		}
+		gen_bump(dx, dy, dx + w, dy + h);
+	} else
+		gpu_mark(dx, dy, dx + w, dy + h);
 	SceGxmTexture tex = s_vram->tex; // point, repeat (the source wraps)
 	s_blit_snap = k_scale[gxr_level] != (float)(int)k_scale[gxr_level];
 	blit(&tex, dx, dy, w, h, sx / 1024.0f, sy / 512.0f, (sx + w) / 1024.0f, (sy + h) / 512.0f, msb);
@@ -1131,6 +1337,8 @@ void gxr_end_frame(int *splits, int *scenes)
 	ps1v_pgxp_frame++;
 	if (ps1v_pgxp_frame % 300 == 0) {
 		RSTV_LOG("gxr: vertices plain %u clip %u win %u clip+win %u, semi %u | exact by address %u by position %u", dbg_v[0][0], dbg_v[1][0], dbg_v[0][1], dbg_v[1][1], dbg_semi, dbg_pmem, dbg_phash);
+		RSTV_LOG("gxr: texture cache hits %u decodes %u not usable %u", dbg_tc_hit, dbg_tc_dec, dbg_tc_no);
+		dbg_tc_hit = dbg_tc_dec = dbg_tc_no = 0;
 		dbg_pmem = dbg_phash = 0;
 		memset(dbg_v, 0, sizeof(dbg_v));
 		dbg_semi = 0;
@@ -1170,6 +1378,7 @@ void gxr_sync_all(void)
 void gxr_state_loaded(void)
 {
 	memset(s_gpu_blk, 0, sizeof(s_gpu_blk));
+	gen_bump(0, 0, 1024, 512);
 }
 
 // after a savestate is loaded: the scaled VRAM rebuilt from gpulib's copy, in a scene of its own (as at a change of level)
