@@ -1,0 +1,26 @@
+# PS1 Vita
+
+A standalone PlayStation emulator for the PS Vita, built on the PCSX-ReARMed
+core (linked in directly through its libretro entry points, no RetroArch).
+
+- Renderer on the Vita GPU (sceGxm): the PS1 VRAM lives in a GPU render
+  target at up to 2x (native Vita resolution), with an automatic resolution
+  (2x, 1.5x, 1.25x, 1x) that keeps 60 fps.
+- PGXP (exact vertex positions), bilinear / anisotropic texture filter.
+- 16:9 and 60 fps patches (DuckStation cheat database format), a 60 fps
+  patch that slows a game down is taken back by itself.
+- Pause menu (tap the screen): save/load state, settings, back to the list.
+- Game list as an icon grid (ICON0.PNG of PBP files, or `<game>.png`).
+
+Games go in `ux0:data/ps1v/games`, the BIOS in `ux0:data/ps1v`.
+
+## Build
+
+Needs VitaSDK and the core from
+https://github.com/marcellomassardo-collab/pcsx_rearmed (branch `vita-gxm`)
+next to this folder as `../pcsx_rearmed`:
+
+    make -f Makefile.libretro platform=vita BUILTIN_GPU=gxm USE_ASYNC_GPU=0   # in ../pcsx_rearmed
+    cmake -S . -B b -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build b
+
+License: GPLv2 (as PCSX-ReARMed).
