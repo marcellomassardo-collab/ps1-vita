@@ -51,7 +51,7 @@ static const char *vs_prim_body =
 	"void main(float3 position, float2 texcoord, float4 color, float4 tp, float4 win,\n"
 	"  float4 out vPosition : POSITION, float2 out vTex : TEXCOORD0, half4 out vCol : TEXCOORD1\n"
 	"#if KIND\n"
-	"  , half4 out vTp : TEXCOORD2\n"
+	"  , half4 out vTp : TEXCOORD2, float2 out vVp : TEXCOORD5\n"
 	"#endif\n"
 	"#if WIN\n"
 	"  , float4 out vWin : TEXCOORD3\n"
@@ -65,7 +65,7 @@ static const char *vs_prim_body =
 	"  vPosition = float4((position.x * (1.0 / 512.0) - 1.0) * w, (position.y * (1.0 / 256.0) - 1.0) * w, 0.5 * w, w);\n"
 	"  vTex = texcoord; vCol = color;\n"
 	"#if KIND\n"
-	"  vTp = tp;\n"
+	"  vTp = tp; vVp = position.xy;\n"
 	"#endif\n"
 	"#if WIN\n"
 	"  vWin = win;\n"
@@ -133,6 +133,9 @@ static const char *fs_prim_body =
 	"float4 main(float2 vTex : TEXCOORD0, half4 vCol : TEXCOORD1\n"
 	"#if KIND\n"
 	"  , half4 vTp0 : TEXCOORD2\n"
+	"#if !BILIN\n"
+	"  , float2 vVp : TEXCOORD5\n"
+	"#endif\n"
 	"#endif\n"
 	"#if WIN\n"
 	"  , float4 vWin : TEXCOORD3\n"
@@ -182,7 +185,11 @@ static const char *fs_prim_body =
 	"#endif\n"
 	"  float semi = t.a > 0.5 ? 1.0 : 0.0;\n"
 	"#else\n"
-	"  float4 t = texel(vram, floor(vTex), vTp, vWin);\n"
+	// the PS1 takes the texel nearest to the value at the pixel's corner (half a texel added, Mednafen-exact), not the
+	// one under the centre truncated: the same for 1:1 sprites, but a sky polygon with u going 208 -> 209 (two colours of
+	// a palette) showed 208 nearly everywhere: sand-coloured holes in Tekken 3's sky. (vVp: the PS1 position, for the change
+	// per PS1 pixel at any scale and either axis direction)
+	"  float4 t = texel(vram, floor(vTex - 0.5 * (ddx(vTex) / ddx(vVp.x) + ddy(vTex) / ddy(vVp.y)) + 0.5), vTp, vWin);\n"
 	"  if (t.a < 0.0) discard;\n"
 	"  float semi = t.a;\n"
 	"#endif\n"
@@ -463,16 +470,34 @@ static void tex_hazard(int depth, int tpx, int tpy, int clutx, int cluty, int um
 
 // draws n (3 or 4) vertices: a triangle or a quad (0 1 2, 1 2 3)
 // tex: 0 or 1; tpage: E1 bits; clut: the clut half word; semi: semi-transparent; raw: no colour modulation
-static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clut, int semi, int raw)
+// the PS1 skips a triangle with an edge too long (x >= 1024, y >= 512), each triangle of a quad on its own. ixy: the
+// integer positions of the command (the check is on those: a PGXP position a fraction past them turned a 511-pixel sky
+// polygon into a 512 one, dropped: holes in Tekken 3's sky); NULL = the positions of pv
+static int tri_big(const int *ixy, int a, int b, int c)
 {
-	// the PS1 skips polygons with an edge too long (x >= 1024, y >= 512)
-	for (int i = 0; i < n; i++)
-		for (int j = i + 1; j < n; j++) {
-			if (n == 4 && ((i == 0 && j == 3) || (i == 1 && j == 2)))
-				continue; // the diagonal 1-2 is shared, 0-3 is not an edge
-			if (pv[i].x - pv[j].x >= 1024 || pv[j].x - pv[i].x >= 1024 || pv[i].y - pv[j].y >= 512 || pv[j].y - pv[i].y >= 512)
-				return;
-		}
+	const int t[3] = { a, b, c };
+	for (int i = 0; i < 3; i++) {
+		const int p = t[i], q = t[(i + 1) % 3];
+		const int dx = ixy[p * 2] - ixy[q * 2], dy = ixy[p * 2 + 1] - ixy[q * 2 + 1];
+		if (dx >= 1024 || -dx >= 1024 || dy >= 512 || -dy >= 512)
+			return 1;
+	}
+	return 0;
+}
+static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clut, int semi, int raw, const int *ixy)
+{
+	int own[8];
+	if (!ixy) {
+		for (int i = 0; i < n; i++) { own[i * 2] = (int)pv[i].x; own[i * 2 + 1] = (int)pv[i].y; }
+		ixy = own;
+	}
+	const int big0 = tri_big(ixy, 0, 1, 2), big1 = n == 4 && tri_big(ixy, 1, 2, 3);
+	if (big0 && (n == 3 || big1))
+		return;
+	if (big0 || big1) { // a quad with one triangle too big: the other one alone
+		draw_poly(pv + big0, 3, tex, tpage, clut, semi, raw, ixy + big0 * 2);
+		return;
+	}
 	const int depth = (tpage >> 7) & 3;
 	const int kind = tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	const int mode = (tpage >> 5) & 3;
@@ -587,7 +612,7 @@ static void draw_line(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, 
 	q[2].x = bx + ex - px; q[2].y = by + ey - py; q[2].col = c1;
 	q[3].x = bx + ex + px; q[3].y = by + ey + py; q[3].col = c1;
 	for (int i = 0; i < 4; i++) { q[i].u = q[i].v = 0; q[i].w = 1; }
-	draw_poly(q, 4, 0, s_tpage, 0, semi, 0);
+	draw_poly(q, 4, 0, s_tpage, 0, semi, 0, NULL);
 }
 
 static void draw_sprite(int x, int y, int w, int h, uint32_t col, int tex, int u, int v, uint32_t clut, int semi, int raw)
@@ -603,7 +628,7 @@ static void draw_sprite(int x, int y, int w, int h, uint32_t col, int tex, int u
 	q[2].x = (float)x; q[2].y = (float)(y + h); q[2].u = u0; q[2].v = v1;
 	q[3].x = (float)(x + w); q[3].y = (float)(y + h); q[3].u = u1; q[3].v = v1;
 	for (int i = 0; i < 4; i++) { q[i].col = col; q[i].w = 1; }
-	draw_poly(q, 4, tex, s_tpage, clut, semi, raw);
+	draw_poly(q, 4, tex, s_tpage, clut, semi, raw, NULL);
 }
 
 static void draw_fill(int x, int y, int w, int h, uint32_t col)
@@ -940,6 +965,7 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 			uint32_t clut = 0, tpage = s_tpage;
 			int k = 0, found = 0; // (found: vertices whose depth is certain, from the RAM address)
 			float pz[4];
+			int ixy[8]; // (the command's integer positions, for the size check)
 			uint32_t col = w[0] & 0xffffff;
 			for (int i = 0; i < n; i++) {
 				if (gour && i > 0)
@@ -948,6 +974,7 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 				const uint32_t xy = w[k++];
 				v[i].x = (float)(sext11(xy) + s_offx);
 				v[i].y = (float)(sext11(xy >> 16) + s_offy);
+				ixy[i * 2] = sext11(xy); ixy[i * 2 + 1] = sext11(xy >> 16);
 				v[i].w = 1;
 				if (gxr_pgxp) {
 					// first by RAM address (the list is read in place), then by screen position
@@ -985,7 +1012,7 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 				s_tpage = (s_tpage & ~0x9ffu) | tpage;
 				ex_regs[1] = (ex_regs[1] & ~0x1ffu) | (tpage & 0x1ff);
 			}
-			draw_poly(v, n, tex, tex ? tpage : s_tpage, clut, semi, raw);
+			draw_poly(v, n, tex, tex ? tpage : s_tpage, clut, semi, raw, ixy);
 			gput_sum(cycles_sum, cycles, gour ? (tex ? gput_poly_base_gt() : gput_poly_base_g()) : (tex ? gput_poly_base_t() : gput_poly_base()));
 			break;
 		}

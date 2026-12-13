@@ -11,7 +11,7 @@ add_executable(ps1v src/main.c src/sbrk.c src/gpu_gxm.c src/video/gx.c)
 target_include_directories(ps1v PRIVATE src "${CORE}/deps/libretro-common/include")
 target_link_libraries(ps1v "${CORE}/pcsx_rearmed_libretro_vita.a"
   vitashark SceShaccCgExt SceShaccCg_stub taihen_stub SceKernelDmacMgr_stub SceGxm_stub SceDisplay_stub SceCommonDialog_stub
-  SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceCtrl_stub SceTouch_stub ScePower_stub SceSysmodule_stub SceLibKernel_stub SceKernelThreadMgr_stub
+  SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceCtrl_stub SceTouch_stub ScePower_stub SceSysmodule_stub ScePvf_stub SceLibKernel_stub SceKernelThreadMgr_stub
   stdc++ pthread png16 z m c)
 vita_create_self(eboot.bin ps1v UNSAFE)
 vita_create_vpk(ps1v.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
