@@ -9,6 +9,7 @@ core (linked in directly through its libretro entry points, no RetroArch).
 - PGXP (exact vertex positions), bilinear / anisotropic texture filter.
 - 16:9 and 60 fps patches (DuckStation cheat database format), a 60 fps
   patch that slows a game down is taken back by itself.
+- Menu text in the Vita's own system font.
 - Pause menu (tap the screen): save/load state, settings, back to the list.
 - Game list as an icon grid (ICON0.PNG of PBP files, or `<game>.png`).
 
