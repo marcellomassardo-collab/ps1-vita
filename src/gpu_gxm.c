@@ -125,11 +125,12 @@ static const char *fs_prim_body =
 	"  float idx = uv.x - qx * 2.0 < 0.5 ? (lo.x + hi.x * 16.0) + lo.y * 32.0 : hi.y + (lo.z + hi.z * 4.0) * 4.0 + abit * 128.0;\n"
 	"  float4 t = fetch(vram, float2(vTp.z + idx, vTp.w));\n"
 	"#elif KIND == 4\n"
-	// 4-bit, decoded by the CPU (the palette colours as VRAM words, 256 x 256, in place of the VRAM). The texel picked
+	// 4-bit, decoded by the CPU (256 x 256 RGBA8: alpha 0 transparent, 254 semi-transparent, 255 opaque). The texel picked
 	// with comparisons, like the VRAM decode: plain uv (or min()/floor() arithmetic) garbled FF9's menu text
 	"  float qx = floor(uv.x * 0.25); float sub = uv.x - qx * 4.0;\n"
 	"  float ux = qx * 4.0 + (sub < 1.5 ? (sub < 0.5 ? 0.0 : 1.0) : (sub < 2.5 ? 2.0 : 3.0));\n"
 	"  float4 t = tex2D(vram, (float2(ux, floor(uv.y + 0.5)) + 0.5) * (1.0 / 256.0));\n" // (repeat: the page wraps, as u and v do)
+	"  return float4(t.rgb, t.a < 0.5 ? -1.0 : (t.a < 0.998 ? 1.0 : 0.0));\n"
 	"#else\n"
 	"  float4 t = fetch(vram, vTp.xy + uv);\n"
 	"#endif\n"
@@ -150,6 +151,9 @@ static const char *fs_prim_body =
 	"#if CLIP\n"
 	"  , float3 vPos3 : TEXCOORD4\n"
 	"#endif\n"
+	"#if KIND == 4 && BILIN\n"
+	"  , uniform sampler2D vlin\n"
+	"#endif\n"
 	"  , uniform sampler2D vram, uniform float4 area, uniform float4 cfg) : COLOR\n"
 	"{\n"
 	"#if FLAT\n"
@@ -169,6 +173,13 @@ static const char *fs_prim_body =
 	"  float4 vWin = float4(0.0, 0.0, 0.0, 0.0);\n"
 	"#endif\n"
 	"#if BILIN\n"
+	"#if KIND == 4\n"
+	// decoded texture: the GPU's own bilinear filter, one fetch. Transparent texels are 0 in all four channels, so the
+	// filtered alpha is the covered share and rgb / alpha the average of the covered texels (as the shader version below);
+	// the semi-transparency flag from the nearest texel (the same memory with point sampling)
+	"#define BILSAMP(ST, T, WW) { float4 c_ = tex2D(vlin, (ST) * (1.0 / 256.0)); float pa_ = tex2D(vram, (ST) * (1.0 / 256.0)).a; \\\n"
+	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), (pa_ > 0.5 && pa_ < 0.998) ? 1.0 : 0.0); }\n"
+	"#else\n"
 	// bilinear between the 4 texels around (transparent ones left out; less than half covered = transparent)
 	"#define BILSAMP(ST, T, WW) { float2 st_ = (ST) - 0.5; float2 b0 = floor(st_); float2 f = st_ - b0; \\\n"
 	"  float4 t00 = texel(vram, b0, vTp, vWin); float4 t10 = texel(vram, b0 + float2(1.0, 0.0), vTp, vWin); \\\n"
@@ -176,6 +187,7 @@ static const char *fs_prim_body =
 	"  float4 wv = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y); \\\n"
 	"  wv *= float4(t00.a >= 0.0 ? 1.0 : 0.0, t10.a >= 0.0 ? 1.0 : 0.0, t01.a >= 0.0 ? 1.0 : 0.0, t11.a >= 0.0 ? 1.0 : 0.0); \\\n"
 	"  WW = wv.x + wv.y + wv.z + wv.w; T = (t00 * wv.x + t10 * wv.y + t01 * wv.z + t11 * wv.w) / max(WW, 0.0001); }\n"
+	"#endif\n"
 	"#if BILIN == 2\n"
 	// anisotropic (2 taps): two bilinear samples along the direction the texture is squeezed most on screen
 	"  float2 dx = ddx(vTex), dy = ddy(vTex);\n"
@@ -235,7 +247,7 @@ typedef struct {
 enum { B_NONE, B_HALF, B_ADD, B_SUB, B_MASK };
 typedef struct {
 	GxProg *p;
-	GxParam vram, area, cfg;
+	GxParam vram, area, cfg, vlin; // (vlin: kind 4 with bilinear, the decoded texture with the GPU's filter)
 	int failed;
 } PrimProg;
 static PrimProg s_pp[5][3][5][2][3][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask][bilinear: 0 no, 1 bilinear, 2 anisotropic]
@@ -272,6 +284,8 @@ static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int
 		pp->vram = gx_param(pp->p, "vram");
 		pp->area = gx_param(pp->p, "area");
 		pp->cfg = gx_param(pp->p, "cfg");
+		if (kind == 4 && bil)
+			pp->vlin = gx_param(pp->p, "vlin");
 	}
 	return pp;
 }
@@ -321,6 +335,8 @@ static void batch_flush(void)
 			memcpy(s_last_area, s_cur.area, sizeof(s_last_area));
 		}
 		gx_set_tex(pp->vram, s_cur.kind == 4 ? s_cur.ctex : s_vram);
+		if (s_cur.kind == 4)
+			gx_set_tex(pp->vlin, s_cur.ctex + 1); // (the same texels, linear filter: TcEnt.t[1])
 		gx_draw(SCE_GXM_PRIMITIVE_TRIANGLES, v, gx_seq_indices(s_nv), s_nv);
 		dbg_draws++;
 		dbg_v[s_cur.clip][s_cur.win] += s_nv;
@@ -451,9 +467,9 @@ static void gen_bump_wrap(int x, int y, int w, int h) // (a rectangle that may w
 }
 
 int gxr_tcache = 1; // (flag file notc: off)
-#define TC_N 96
+#define TC_N 64
 // (one 2048 x 3072 atlas instead, to keep batches whole: stripes at the page edges and slower; 4096 wide: black)
-typedef struct { uint32_t key, stamp, checked, used; GxTex t; } TcEnt;
+typedef struct { uint32_t key, stamp, checked, used; GxTex t[2]; } TcEnt; // t[0] point, t[1] linear (same memory)
 static TcEnt s_tc[TC_N];
 static uint32_t s_tc_key[TC_N]; // (the keys alone, for a quick search; ~0 = empty)
 static uint8_t s_tc_hint[256];  // (the slot a key hashed here was last found in)
@@ -475,7 +491,7 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 	if (s_tc_state <= 0) {
 		if (s_tc_state < 0 || !gpu.vram)
 			return NULL;
-		uint8_t *m = (uint8_t *)gx_gpu_mem(TC_N * 256 * 256 * 2);
+		uint8_t *m = (uint8_t *)gx_gpu_mem(TC_N * 256 * 256 * 4);
 		if (!m) {
 			s_tc_state = -1;
 			RSTV_LOG("gxr: texture cache: no memory");
@@ -485,13 +501,17 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 			TcEnt *e = &s_tc[i];
 			memset(e, 0, sizeof(*e));
 			e->key = s_tc_key[i] = ~0u;
-			e->t.data = m + i * 256 * 256 * 2;
-			e->t.w = e->t.h = 256;
-			e->t.stride = 512;
-			e->t.bpp = 16;
-			sceGxmTextureInitLinear(&e->t.tex, e->t.data, SCE_GXM_TEXTURE_FORMAT_U1U5U5U5_ABGR, 256, 256, 0);
-			sceGxmTextureSetMinFilter(&e->t.tex, SCE_GXM_TEXTURE_FILTER_POINT);
-			sceGxmTextureSetMagFilter(&e->t.tex, SCE_GXM_TEXTURE_FILTER_POINT);
+			for (int k = 0; k < 2; k++) {
+				GxTex *t = &e->t[k];
+				t->data = m + i * 256 * 256 * 4;
+				t->w = t->h = 256;
+				t->stride = 1024;
+				t->bpp = 32;
+				sceGxmTextureInitLinear(&t->tex, t->data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256, 256, 0);
+				const SceGxmTextureFilter fl = k ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
+				sceGxmTextureSetMinFilter(&t->tex, fl);
+				sceGxmTextureSetMagFilter(&t->tex, fl);
+			}
 		}
 		s_tc_state = 1;
 	}
@@ -512,7 +532,7 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 			e->checked = s_gen_now;
 			e->used = now;
 			dbg_tc_hit++;
-			return &e->t;
+			return &e->t[0];
 		}
 		e->key = s_tc_key[e - s_tc] = ~0u; // (stale)
 		e = NULL; // another slot: the GPU may still read this one, or hold its old texels in its texture cache
@@ -544,11 +564,15 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 		}
 		s_tc_hint[h] = (uint8_t)(e - s_tc);
 	}
-	uint16_t pal[256];
+	// RGBA8: the 5-bit channels widened, alpha 0 for the transparent colour (0x0000), 254 semi-transparent, 255 opaque
+	uint32_t pal[256];
 	const uint16_t *cl = gpu.vram + cly * 1024;
-	for (int i = 0; i < cw; i++)
-		pal[i] = cl[(clx + i) & 1023];
-	static uint16_t row[256];
+	for (int i = 0; i < cw; i++) {
+		const unsigned c = cl[(clx + i) & 1023];
+		const unsigned r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+		pal[i] = !c ? 0 : (uint32_t)(((r << 3) | (r >> 2)) | ((g << 3) | (g >> 2)) << 8 | ((b << 3) | (b >> 2)) << 16 | (c & 0x8000 ? 254u : 255u) << 24);
+	}
+	static uint32_t row[256];
 	for (int y = 0; y < 256; y++) {
 		const uint16_t *src = gpu.vram + (py + y) * 1024;
 		if (!depth)
@@ -565,7 +589,7 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 				row[i * 2] = pal[w & 255];
 				row[i * 2 + 1] = pal[w >> 8];
 			}
-		memcpy(e->t.data + y * 512, row, 512);
+		memcpy(e->t[0].data + y * 1024, row, 1024);
 	}
 	if (churn[tpage & 31] < 255)
 		churn[tpage & 31]++;
@@ -573,7 +597,7 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 	e->stamp = e->checked = s_gen_now;
 	e->used = now;
 	dbg_tc_dec++;
-	return &e->t;
+	return &e->t[0];
 }
 
 // a read of [x0,x1) x [y0,y1) (VRAM wraps around): ends the scene when it was written in this scene
@@ -1309,8 +1333,11 @@ out:
 
 // ------------------------------------------------------------------ frontend side
 
+unsigned gxr_game_frames; // (display address changes: the pictures the game itself makes; a 30 fps game shows each twice)
 void ps1v_gpu_flip(int src_x, int src_y, int x, int y, int w, int h, int hres, int vres)
 {
+	if (src_x != s_disp.sx || src_y != s_disp.sy)
+		gxr_game_frames++;
 	s_disp.sx = src_x; s_disp.sy = src_y;
 	s_disp.x = x; s_disp.y = y; s_disp.w = w; s_disp.h = h;
 	s_disp.hres = hres; s_disp.vres = vres;
