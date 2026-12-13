@@ -429,7 +429,6 @@ typedef struct {
 typedef struct { uint32_t key, frame; float x, y, z; } PS1VPgxp;
 PS1VPgxp ps1v_pgxp[16384]; // (4096 filled up in busy scenes: neighbours fell back to whole pixels, gaps)
 uint32_t ps1v_pgxp_frame = 1;
-
 // PGXP memory mode: the GTE screen registers stored to RAM (SWC2) keep their exact value by address; the GPU reads
 // its commands straight from RAM, so each vertex finds its own (no collisions between vertices on the same pixel)
 typedef struct { uint32_t word; int ok; float x, y, z; } PS1VFifo;
@@ -981,13 +980,13 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 					const uint32_t ra = (uint32_t)((const uint8_t *)&w[k - 1] - ps1v_ram);
 					const PS1VMem *m = ra < 0x200000 ? &ps1v_pmem[(ra >> 2) & (PGXP_MEM - 1)] : NULL;
 					const PS1VPgxp *e = &ps1v_pgxp[(xy * 2654435761u) >> 18];
-					if (m && m->addr == ra && m->word == xy && ps1v_pgxp_frame - m->frame <= 1) {
+					if (m && m->addr == ra && m->word == xy && ps1v_pgxp_frame - m->frame <= 3) {
 						v[i].x = m->x + s_offx;
 						v[i].y = m->y + s_offy;
 						pz[i] = m->z;
 						found++;
 						dbg_pmem++;
-					} else if (e->key == xy && ps1v_pgxp_frame - e->frame <= 1) {
+					} else if (e->key == xy && ps1v_pgxp_frame - e->frame <= 3) { // (3 frames: FF9 builds its lists 2-3 frames before they are drawn: nothing matched, characters wobbled)
 						// the exact position per vertex (a vertex shared by two polygons lands in the same place in both: no gaps)
 						v[i].x = e->x + s_offx;
 						v[i].y = e->y + s_offy;
