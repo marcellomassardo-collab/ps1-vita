@@ -253,6 +253,15 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
 				}
 			}
 		}
+		// the bilinear filter also reads the texel past the last column and row: repeat the frame's edge there, or
+		// what an older, larger frame left in the texture shows as a line (the right edge of Tekken 3's movies)
+		if (w < (unsigned)t->w)
+			for (unsigned y = 0; y < h; y++) {
+				uint32_t *row = (uint32_t *)(t->data + y * t->stride);
+				row[w] = row[w - 1];
+			}
+		if (h < (unsigned)t->h)
+			memcpy(t->data + h * t->stride, t->data + (h - 1) * t->stride, (w < (unsigned)t->w ? w + 1 : w) * 4);
 		s_fw = w; s_fh = h; s_have = 1;
 		gxr_sw_frame();
 	}
