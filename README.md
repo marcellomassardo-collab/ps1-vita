@@ -11,13 +11,14 @@ core (linked in directly through its libretro entry points, no RetroArch).
   itself. Bilinear switches off by itself in scenes that would drop frames.
 - DualShock pad: analog games use the sticks, L + R + START is the ANALOG
   button, the left stick works as the d-pad in digital games.
+- Second player: buttons sent from a PC as player 2 through [vitacompanion](https://github.com/marcellomassardo-collab/vitacompanion) (`press p2-cross`), or controller port 1 on a PS TV.
 - 16:9 and 60 fps patches (DuckStation cheat database format), a 60 fps
   patch that slows a game down is taken back by itself.
 - Menu text in the Vita's own system font.
 - Pause menu (tap the screen): save/load state, settings, back to the list.
 - A PSVshell profile `ur0:data/PSVshell/profiles/PS1VITA01` can run the CPU
   at 500 MHz (the log shows the clocks).
-- Game list as an icon grid (ICON0.PNG of PBP files, or `<game>.png`).
+- Game list as an icon grid: `ux0:data/ps1v/previews/<name>.png` if present (the EBOOT.PBP folder name, or the file name without extension), else ICON0.PNG of PBP files, or `<game>.png` next to the game.
 
 Games go in `ux0:data/ps1v/games`, the BIOS in `ux0:data/ps1v`.
 

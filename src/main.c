@@ -314,28 +314,40 @@ static void audio_sample(int16_t l, int16_t r)
 // ---------------------------------------------------------------- input
 // the pad: a DualShock. Games that know it switch it to analog themselves (or the core's list does); L + R + START switches
 // it by hand, like the ANALOG button. In digital mode the left stick also works as the d-pad (games without analog support)
-static SceCtrlData s_pad;
+// The second player: controller port 1 where it exists (PS TV), and the buttons sent from the PC as player 2
+// (vitacompanion: a handheld Vita has no port 1, so the plugin hands them over directly; weak import, optional).
+int vitaCompanionKernelGetPlayer2(void);
+static SceCtrlData s_pads[2];
 extern int padAnalogMode(unsigned int index);
 static void input_poll(void)
 {
-	sceCtrlPeekBufferPositive(0, &s_pad, 1);
-	if (!padAnalogMode(0)) {
-		const int dx = (int)s_pad.lx - 128, dy = (int)s_pad.ly - 128, T = 64; // (half way)
-		if (dx < -T) s_pad.buttons |= SCE_CTRL_LEFT;
-		if (dx > T) s_pad.buttons |= SCE_CTRL_RIGHT;
-		if (dy < -T) s_pad.buttons |= SCE_CTRL_UP;
-		if (dy > T) s_pad.buttons |= SCE_CTRL_DOWN;
+	sceCtrlPeekBufferPositive(0, &s_pads[0], 1);
+	if (sceCtrlPeekBufferPositiveExt2(1, &s_pads[1], 1) < 0) {
+		memset(&s_pads[1], 0, sizeof(s_pads[1]));
+		s_pads[1].lx = s_pads[1].ly = s_pads[1].rx = s_pads[1].ry = 128;
+	}
+	const int p2 = vitaCompanionKernelGetPlayer2(); // (from the PC, through vitacompanion; an error without it)
+	if (p2 > 0) s_pads[1].buttons |= (unsigned)p2;
+	for (int i = 0; i < 2; i++) {
+		SceCtrlData *p = &s_pads[i];
+		if (padAnalogMode(i)) continue;
+		const int dx = (int)p->lx - 128, dy = (int)p->ly - 128, T = 64; // (half way)
+		if (dx < -T) p->buttons |= SCE_CTRL_LEFT;
+		if (dx > T) p->buttons |= SCE_CTRL_RIGHT;
+		if (dy < -T) p->buttons |= SCE_CTRL_UP;
+		if (dy > T) p->buttons |= SCE_CTRL_DOWN;
 	}
 }
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id)
 {
-	if (port) return 0;
-	const unsigned b = s_pad.buttons;
+	if (port > 1) return 0;
+	const SceCtrlData *pad = &s_pads[port];
+	const unsigned b = pad->buttons;
 	if (device == RETRO_DEVICE_JOYPAD) {
 		if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
 			int16_t m = 0;
 			for (unsigned i = 0; i < 16; i++)
-				if (input_state(0, RETRO_DEVICE_JOYPAD, 0, i)) m |= 1 << i;
+				if (input_state(port, RETRO_DEVICE_JOYPAD, 0, i)) m |= 1 << i;
 			return m;
 		}
 		switch (id) {
@@ -359,8 +371,8 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index, unsig
 	}
 	if (device == RETRO_DEVICE_ANALOG) {
 		const int v = (index == RETRO_DEVICE_INDEX_ANALOG_LEFT)
-			? (id == RETRO_DEVICE_ID_ANALOG_X ? s_pad.lx : s_pad.ly)
-			: (id == RETRO_DEVICE_ID_ANALOG_X ? s_pad.rx : s_pad.ry);
+			? (id == RETRO_DEVICE_ID_ANALOG_X ? pad->lx : pad->ly)
+			: (id == RETRO_DEVICE_ID_ANALOG_X ? pad->rx : pad->ry);
 		const int c = (v - 128) * 256;
 		return (int16_t)(c > 32767 ? 32767 : c < -32768 ? -32768 : c);
 	}
@@ -458,7 +470,7 @@ static int pbp_sfo(const char *path, const char *key, char *out, int n)
 	return ok && out[0];
 }
 // ---------------------------------------------------------------- game icons
-// one 1024x1024 atlas of 80x80 icons (up to 143): ICON0.PNG of an Adrenaline EBOOT.PBP, or <game name>.png next to the game file
+// one 1024x1024 atlas of 80x80 icons (up to 143): DATA/previews/<folder or file name>.png, else ICON0.PNG of an Adrenaline EBOOT.PBP, or <game name>.png next to the game file
 #include <png.h>
 static int is_eboot(const char *p);
 #define ICON 80 // (the PS1 icons' own size)
@@ -476,7 +488,29 @@ static int load_icon(Game *g)
 	uint8_t *buf = NULL;
 	long len = 0;
 	FILE *f;
-	if (is_eboot(g->path)) {
+	{ // a picture in DATA/previews comes first: <folder>.png for an EBOOT.PBP, else <file name without extension>.png
+		char p[300], key[256];
+		snprintf(key, sizeof(key), "%s", g->path);
+		char *e = strrchr(key, '/');
+		if (is_eboot(g->path) && e) { *e = 0; e = strrchr(key, '/'); }
+		char *dot = strrchr(key, '.');
+		if (!is_eboot(g->path) && dot && (!e || dot > e)) *dot = 0;
+		snprintf(p, sizeof(p), DATA "/previews/%s.png", e ? e + 1 : key);
+		f = fopen(p, "rb");
+		if (f) {
+			fseek(f, 0, SEEK_END);
+			len = ftell(f);
+			fseek(f, 0, SEEK_SET);
+			if (len > 0 && len < 4 * 1024 * 1024) {
+				buf = (uint8_t *)malloc(len);
+				if (buf && fread(buf, 1, len, f) != (size_t)len) { free(buf); buf = NULL; }
+			}
+			fclose(f);
+		}
+	}
+	if (buf) {
+		// (found)
+	} else if (is_eboot(g->path)) {
 		uint32_t h[10];
 		f = fopen(g->path, "rb");
 		if (!f) return -1;
@@ -1100,6 +1134,7 @@ int main(void)
 	s_rate = (int)(av.timing.sample_rate + 0.5);
 	ps1v_log("av: %ux%u fps %.3f rate %d", av.geometry.base_width, av.geometry.base_height, av.timing.fps, s_rate);
 	retro_set_controller_port_device(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1)); // (DualShock)
+	retro_set_controller_port_device(1, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 1)); // (the second player, port 1)
 
 	load_patch();
 
@@ -1294,7 +1329,7 @@ int main(void)
 			} else
 				was_touch = touch;
 		}
-		if ((s_pad.buttons & (SCE_CTRL_SELECT | SCE_CTRL_START)) == (SCE_CTRL_SELECT | SCE_CTRL_START)) {
+		if ((s_pads[0].buttons & (SCE_CTRL_SELECT | SCE_CTRL_START)) == (SCE_CTRL_SELECT | SCE_CTRL_START)) {
 			if (++quit > 30) break;
 		} else
 			quit = 0;
