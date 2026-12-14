@@ -1042,11 +1042,13 @@ int main(void)
 	s_no60 = file_exists(DATA "/no60");
 	if (file_exists(DATA "/nopgxp")) gxr_pgxp = 0;
 	{ extern int gxr_tcache; if (file_exists(DATA "/notc")) gxr_tcache = 0; }
+	{ extern int gxr_tcpal; if (file_exists(DATA "/tcrgba")) gxr_tcpal = 0; }
 	{ extern int ps1v_pgxp_mem; if (file_exists(DATA "/nopmem")) ps1v_pgxp_mem = 0; }
 	s_fixres = file_exists(DATA "/fixres");
 	if (file_exists(DATA "/nobil")) gxr_bilinear = 0;
 	{ extern int gxr_test_flat; if (file_exists(DATA "/flat")) gxr_test_flat = 1; }
 	if (file_exists(DATA "/s1")) gxr_scale = 1;
+	// (default: bilinear on 3D only. On 2D it costs a lot and the tiles of backgrounds show their seams)
 	if (gxr_bilinear && file_exists(DATA "/bilall")) gxr_bil_all = 1;
 	else if (gxr_bilinear && file_exists(DATA "/aniso")) gxr_aniso = 1;
 	s_bil_user = !gxr_bilinear ? 0 : gxr_bil_all ? 3 : gxr_aniso ? 2 : 1;

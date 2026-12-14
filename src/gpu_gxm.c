@@ -154,6 +154,7 @@ static const char *fs_prim_body =
 	"#if CLIP\n"
 	"  , float3 vPos3 : TEXCOORD4\n"
 	"#endif\n"
+
 	"#if KIND == 4 && BILIN\n"
 	"  , uniform sampler2D vlin\n"
 	"#endif\n"
@@ -176,6 +177,7 @@ static const char *fs_prim_body =
 	"  float4 vWin = float4(0.0, 0.0, 0.0, 0.0);\n"
 	"#endif\n"
 	"#if BILIN\n"
+	// (KIND 4 with bilinear always comes from the RGBA cache: the GPU's filter on palette textures blends the indices)
 	"#if KIND == 4\n"
 	// decoded texture: the GPU's own bilinear filter, one fetch. Transparent texels are 0 in all four channels, so the
 	// filtered alpha is the covered share and rgb / alpha the average of the covered texels (as the shader version below);
@@ -338,8 +340,8 @@ static void batch_flush(void)
 			memcpy(s_last_area, s_cur.area, sizeof(s_last_area));
 		}
 		gx_set_tex(pp->vram, s_cur.kind == 4 ? s_cur.ctex : s_vram);
-		if (s_cur.kind == 4)
-			gx_set_tex(pp->vlin, s_cur.ctex + 1); // (the same texels, linear filter: TcEnt.t[1])
+		if (s_cur.kind == 4 && s_cur.bil)
+			gx_set_tex(pp->vlin, s_cur.ctex + 1); // (the same texels, linear filter: TcEnt.t[1], RGBA cache only)
 		gx_draw(SCE_GXM_PRIMITIVE_TRIANGLES, v, gx_seq_indices(s_nv), s_nv);
 		dbg_draws++;
 		dbg_v[s_cur.clip][s_cur.win] += s_nv;
@@ -603,6 +605,149 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 	return &e->t[0];
 }
 
+// The same cache with the GPU's own palette textures (P4/P8): the page's index bytes are copied as they are (a row is one
+// memcpy, no texel decoding), and the palettes live apart (16 or 256 colours). One page with many palettes (Tekken 3's
+// fighters) is copied once; 8-bit pages fit as well. The shader is the same: the palette carries the alpha codes
+int gxr_tcpal = 1; // (flag file tcrgba: the RGBA decode above instead)
+#define IX_N 48
+#define PL_N 128
+#define CB_N 128
+typedef struct { uint32_t key, stamp, checked, used; uint8_t *data; } IxEnt;
+typedef struct { uint32_t key, stamp, checked, used; uint32_t *pal; } PlEnt;
+typedef struct { int ix, pl; uint32_t ixs, pls; GxTex t[2]; } CbEnt;
+static IxEnt s_ix[IX_N];
+static PlEnt s_pl[PL_N];
+static CbEnt s_cb[CB_N];
+static int s_tcp_state;
+static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
+{
+	if (s_tcp_state <= 0) {
+		if (s_tcp_state < 0 || !gpu.vram)
+			return NULL;
+		uint8_t *m = (uint8_t *)gx_gpu_mem(IX_N * 65536 + PL_N * 1024);
+		if (!m) {
+			s_tcp_state = -1;
+			RSTV_LOG("gxr: palette texture cache: no memory");
+			return NULL;
+		}
+		for (int i = 0; i < IX_N; i++) { memset(&s_ix[i], 0, sizeof(IxEnt)); s_ix[i].key = ~0u; s_ix[i].data = m + i * 65536; }
+		for (int i = 0; i < PL_N; i++) { memset(&s_pl[i], 0, sizeof(PlEnt)); s_pl[i].key = ~0u; s_pl[i].pal = (uint32_t *)(m + IX_N * 65536 + i * 1024); }
+		for (int i = 0; i < CB_N; i++) s_cb[i].ix = -1;
+		s_tcp_state = 1;
+	}
+	const int px = (tpage & 15) * 64, py = ((tpage >> 4) & 1) * 256, pw = depth ? 128 : 64, cw = depth ? 256 : 16;
+	const unsigned now = gx_frame_next(), done = gx_frame_done();
+	// the page's indices
+	const uint32_t ik = (uint32_t)depth << 5 | (tpage & 31);
+	IxEnt *xe = NULL;
+	for (int i = 0; i < IX_N; i++)
+		if (s_ix[i].key == ik) { xe = &s_ix[i]; break; }
+	static uint8_t churn[32];
+	static unsigned churn_t;
+	if (now - churn_t >= 30) {
+		churn_t = now;
+		for (int i = 0; i < 32; i++)
+			churn[i] >>= 1;
+	}
+	if (xe && xe->checked != s_gen_now) {
+		if (tc_region_ok(px, py, pw, 256, xe->stamp))
+			xe->checked = s_gen_now;
+		else {
+			xe->key = ~0u; // (rewritten: a new slot, the GPU may still read this one)
+			xe = NULL;
+			if (churn[tpage & 31] < 255) churn[tpage & 31]++;
+		}
+	}
+	if (!xe) {
+		if (churn[tpage & 31] >= 6 || !tc_region_ok(px, py, pw, 256, s_gen_now)) {
+			dbg_tc_no++;
+			return NULL;
+		}
+		for (int i = 0; i < IX_N; i++)
+			if (done >= s_ix[i].used && (!xe || s_ix[i].used < xe->used))
+				xe = &s_ix[i];
+		if (!xe) {
+			dbg_tc_no++;
+			return NULL;
+		}
+		// (always P8: 4-bit pages one byte a texel, low nibble first as in the PS1's VRAM; the GPU's P4 came out garbled)
+		static uint16_t ex[256];
+		if (!ex[1]) for (int i = 0; i < 256; i++) ex[i] = (uint16_t)((i & 15) | (i >> 4) << 8);
+		static uint8_t row[256];
+		for (int y = 0; y < 256; y++) {
+			const uint16_t *src = gpu.vram + (py + y) * 1024;
+			if (depth)
+				for (int i = 0; i < 128; i++) { const uint16_t w = src[(px + i) & 1023]; row[i * 2] = (uint8_t)w; row[i * 2 + 1] = (uint8_t)(w >> 8); }
+			else
+				for (int i = 0; i < 64; i++) { const uint16_t w = src[(px + i) & 1023]; const uint16_t a = ex[w & 255], b = ex[w >> 8]; row[i * 4] = (uint8_t)a; row[i * 4 + 1] = (uint8_t)(a >> 8); row[i * 4 + 2] = (uint8_t)b; row[i * 4 + 3] = (uint8_t)(b >> 8); }
+			memcpy(xe->data + y * 256, row, 256);
+		}
+		xe->key = ik;
+		xe->stamp = xe->checked = s_gen_now;
+		dbg_tc_dec++;
+	}
+	xe->used = now;
+	// the palette
+	const uint32_t pk = (uint32_t)depth << 20 | (uint32_t)(clx >> 4) << 9 | (uint32_t)cly;
+	PlEnt *pe = NULL;
+	for (int i = 0; i < PL_N; i++)
+		if (s_pl[i].key == pk) { pe = &s_pl[i]; break; }
+	if (pe && pe->checked != s_gen_now) {
+		if (tc_region_ok(clx, cly, cw, 1, pe->stamp))
+			pe->checked = s_gen_now;
+		else {
+			pe->key = ~0u;
+			pe = NULL;
+		}
+	}
+	if (!pe) {
+		if (!tc_region_ok(clx, cly, cw, 1, s_gen_now)) {
+			dbg_tc_no++;
+			return NULL;
+		}
+		for (int i = 0; i < PL_N; i++)
+			if (done >= s_pl[i].used && (!pe || s_pl[i].used < pe->used))
+				pe = &s_pl[i];
+		if (!pe) {
+			dbg_tc_no++;
+			return NULL;
+		}
+		// RGBA8: the 5-bit channels widened, alpha 0 for the transparent colour (0x0000), 254 semi-transparent, 255 opaque
+		const uint16_t *cl = gpu.vram + cly * 1024;
+		for (int i = 0; i < cw; i++) {
+			const unsigned c = cl[(clx + i) & 1023];
+			const unsigned r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+			pe->pal[i] = !c ? 0 : (uint32_t)(((r << 3) | (r >> 2)) | ((g << 3) | (g >> 2)) << 8 | ((b << 3) | (b >> 2)) << 16 | (c & 0x8000 ? 254u : 255u) << 24);
+		}
+		pe->key = pk;
+		pe->stamp = pe->checked = s_gen_now;
+	}
+	pe->used = now;
+	// the texture header for this page + palette
+	const int xi = (int)(xe - s_ix), pi = (int)(pe - s_pl);
+	const unsigned h = ((unsigned)xi * 31u + (unsigned)pi * 7u) & (CB_N - 1);
+	CbEnt *c = &s_cb[h];
+	if (c->ix != xi || c->pl != pi || c->ixs != xe->stamp || c->pls != pe->stamp) {
+		if (s_nv && s_cur.ctex == &c->t[0])
+			batch_flush(); // (the batch drawn with the old header goes first)
+		for (int k = 0; k < 2; k++) {
+			GxTex *t = &c->t[k];
+			t->data = xe->data;
+			t->w = t->h = 256;
+			t->stride = 256;
+			t->bpp = 8;
+			sceGxmTextureInitLinear(&t->tex, xe->data, SCE_GXM_TEXTURE_FORMAT_P8_ABGR, 256, 256, 0);
+			sceGxmTextureSetPalette(&t->tex, pe->pal);
+			const SceGxmTextureFilter fl = k ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT;
+			sceGxmTextureSetMinFilter(&t->tex, fl);
+			sceGxmTextureSetMagFilter(&t->tex, fl);
+		}
+		c->ix = xi; c->pl = pi; c->ixs = xe->stamp; c->pls = pe->stamp;
+	}
+	dbg_tc_hit++;
+	return &c->t[0];
+}
+
 // a read of [x0,x1) x [y0,y1) (VRAM wraps around): ends the scene when it was written in this scene
 static void hazard(int x0, int y0, int x1, int y1)
 {
@@ -713,7 +858,11 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	const uint16_t tpx = (uint16_t)((tpage & 15) * 64), tpy = (uint16_t)(((tpage >> 4) & 1) * 256);
 	const uint16_t clx = (uint16_t)((clut & 63) * 16), cly = (uint16_t)((clut >> 6) & 511);
 	// (4-bit only: 8-bit decoded textures left black dots in Crash 2's warp room portal, cause not found)
-	const GxTex *ct = tex && depth == 0 && gxr_tcache ? tc_get(depth, tpage, clx, cly) : NULL;
+	// filtered primitives: the RGBA cache (the GPU's own bilinear); the others: native palettes (no decoding at all)
+	const int pbil = !(tex && gxr_bilinear && (gxr_bil_all || pv[0].w != 1.0f)) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
+	// (the RGBA cache stays 4-bit only: 8-bit decoded there came out garbled, cause not found; the palette textures are right)
+	const GxTex *ct = !tex || !gxr_tcache || depth > 1 ? NULL : !pbil && gxr_tcpal ? tcp_get(depth, tpage, clx, cly)
+	                : depth == 0 ? tc_get(depth, tpage, clx, cly) : NULL;
 	s_next_ctex = ct;
 	const int kind = ct ? 4 : tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	uint16_t win[4] = { 0, 0, 0, 0 };
@@ -783,7 +932,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		default: cfg[0] = 1; cfg[1] = 0; cfg[2] = 0.25f; break; // B + F/4
 		}
 		cfg[3] = (float)s_mask_set;
-		batch_state(kind, passes[p][0], passes[p][1], clip, winmode, !(tex && gxr_bilinear && (gxr_bil_all || pv[0].w != 1.0f)) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1, cfg, s_area); // (no filtering with a texture window: tiles repeat, and that shader is too big for the compiler)
+		batch_state(kind, passes[p][0], passes[p][1], clip, winmode, pbil, cfg, s_area); // (no filtering with a texture window: tiles repeat, and that shader is too big for the compiler)
 		static const int tri[2][3] = { { 0, 1, 2 }, { 1, 2, 3 } };
 		for (int t = 0; t < n - 2; t++)
 			for (int k = 0; k < 3; k++) {
