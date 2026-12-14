@@ -1,0 +1,11 @@
+# vitacompanion's kernel library (github.com/marcellomassardo-collab/vitacompanion), only the function this app uses;
+# linked as a weak import: without the plugin the call just fails.
+modules:
+  vitacompanion_kernel:
+    nid: 0xc5e10fb8
+    libraries:
+      VitaCompanionKernel:
+        kernel: false
+        nid: 0xd82ae4b1
+        functions:
+          vitaCompanionKernelGetPlayer2: 0xa31bb10e
