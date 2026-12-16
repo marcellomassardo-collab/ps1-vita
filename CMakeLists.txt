@@ -25,7 +25,7 @@ target_link_libraries(ps1v "${CORE}/pcsx_rearmed_libretro_vita.a"
   SceAppMgr_stub SceAppUtil_stub SceAudio_stub SceCtrl_stub SceTouch_stub ScePower_stub SceSysmodule_stub ScePvf_stub SceLibKernel_stub SceKernelThreadMgr_stub
   stdc++ pthread png16 z m c)
 vita_create_self(eboot.bin ps1v UNSAFE)
-vita_create_vpk(ps1v.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
+vita_create_vpk(ps1-vita.vpk ${VITA_TITLEID} eboot.bin VERSION ${VITA_VERSION} NAME ${VITA_APP_NAME}
   FILE sce_sys/icon0.png sce_sys/icon0.png
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png

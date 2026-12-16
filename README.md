@@ -1,4 +1,17 @@
+<p align="center"><img src="docs/banner.png" alt="PS1 Vita"></p>
+
 # PS1 Vita
+
+Your PlayStation games on the PS Vita, sharper than the original and at 60 fps.
+
+## Install
+
+1. Download `ps1-vita.vpk` from the [latest release](../../releases/latest) and install it with VitaShell.
+2. Put your games in `ux0:data/ps1v/games` (`.cue`, `.chd`, `.pbp`) and your own BIOS in `ux0:data/ps1v/bios`.
+
+You need a Vita with HENkaku or Enso, and `libshacccg.suprx` installed. No BIOS and no games are included.
+
+## What it does
 
 A standalone PlayStation emulator for the PS Vita, built on the PCSX-ReARMed
 core (linked in directly through its libretro entry points, no RetroArch).
@@ -20,7 +33,7 @@ core (linked in directly through its libretro entry points, no RetroArch).
   at 500 MHz (the log shows the clocks).
 - Game list as an icon grid: `ux0:data/ps1v/previews/<name>.png` if present (the EBOOT.PBP folder name, or the file name without extension), else ICON0.PNG of PBP files, or `<game>.png` next to the game.
 
-Games go in `ux0:data/ps1v/games`, the BIOS in `ux0:data/ps1v`.
+Games go in `ux0:data/ps1v/games`, the BIOS in `ux0:data/ps1v/bios`.
 
 ## Build
 
