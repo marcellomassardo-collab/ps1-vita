@@ -479,21 +479,24 @@ static int pbp_sfo(const char *path, const char *key, char *out, int n)
 	return ok && out[0];
 }
 // ---------------------------------------------------------------- game icons
-// one 1024x1024 atlas of 80x80 icons (up to 143): DATA/previews/<folder or file name>.png, else ICON0.PNG of an Adrenaline EBOOT.PBP, or <game name>.png next to the game file
+// one 1024x1536 atlas of 96x96 icons (up to 159): DATA/previews/<folder or file name>.png, else ICON0.PNG of an Adrenaline EBOOT.PBP, or <game name>.png next to the game file
 #include <png.h>
 static int is_eboot(const char *p);
-#define ICON 80 // (the PS1 icons' own size)
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define ICON 96 // (the covers are larger, the PS1 icons are 80x80)
 #define ATLAS 1024
+#define ATLAS_H 1536
 #define ICON_PER_ROW (ATLAS / ICON)
+#define ICON_ROWS (ATLAS_H / ICON)
 static GxTex *s_icons;
 static int s_nicons;
 static int load_icon(Game *g)
 {
 	if (!s_icons) {
-		s_icons = gx_tex(ATLAS, ATLAS, GX_RGBA8, 1, 0);
+		s_icons = gx_tex(ATLAS, ATLAS_H, GX_RGBA8, 1, 0);
 		if (!s_icons) return -1;
 	}
-	if (s_nicons + 1 >= ICON_PER_ROW * ICON_PER_ROW) return -1;
+	if (s_nicons + 1 >= ICON_PER_ROW * ICON_ROWS) return -1;
 	uint8_t *buf = NULL;
 	long len = 0;
 	FILE *f;
@@ -560,8 +563,8 @@ static int load_icon(Game *g)
 			const int W = (int)im.width, H = (int)im.height, M = W > H ? W : H;
 			for (int y = 0; y < ICON; y++)
 				for (int x = 0; x < ICON; x++) {
-					const int sx0 = x * M / ICON - (M - W) / 2, sx1 = (x + 1) * M / ICON - (M - W) / 2;
-					const int sy0 = y * M / ICON - (M - H) / 2, sy1 = (y + 1) * M / ICON - (M - H) / 2;
+					const int sx0 = x * M / ICON - (M - W) / 2, sx1 = MAX((x + 1) * M / ICON - (M - W) / 2, sx0 + 1);
+					const int sy0 = y * M / ICON - (M - H) / 2, sy1 = MAX((y + 1) * M / ICON - (M - H) / 2, sy0 + 1); // (at least one pixel: small icons are enlarged)
 					unsigned a[4] = { 0, 0, 0, 0 }, n = 0;
 					for (int yy = sy0; yy < sy1; yy++)
 						for (int xx = sx0; xx < sx1; xx++) {
@@ -669,7 +672,8 @@ static int menu(void)
 	static int sel = 0;
 	unsigned old = ~0u;
 	int top = 0, rep = 0;
-	enum { COLS = 7, ROWS = 3, CW = 132, CH = 150, GX = 18, GY = 40 };
+	enum { COLS = 6, ROWS = 3, CW = 154, CH = 151, GX = 18, GY = 36 };
+	const float TS = 1.15f; // names and help lines
 	for (;;) {
 		SceCtrlData c;
 		sceCtrlPeekBufferPositive(0, &c, 1);
@@ -706,28 +710,28 @@ static int menu(void)
 			const int cx = GX + (i % COLS) * CW, cy = GY + (i / COLS - top) * CH;
 			Game *g = &s_games[i];
 			if (i == sel) fill(cx + 2, cy, cx + CW - 2, cy + CH - 6, 0.2f, 0.35f, 0.6f, 1);
-			const float ix = cx + (CW - ICON) / 2.0f, iy = cy + 8;
+			const float ix = cx + (CW - ICON) / 2.0f, iy = cy + 5;
 			if (!g->icon) g->icon = (short)load_icon(g); // (only the games shown, once)
 			if (g->icon > 0 && s_icons) {
-				const float u = (float)((g->icon % ICON_PER_ROW) * ICON) / ATLAS, v = (float)((g->icon / ICON_PER_ROW) * ICON) / ATLAS;
+				const float u = (float)((g->icon % ICON_PER_ROW) * ICON) / ATLAS, v = (float)((g->icon / ICON_PER_ROW) * ICON) / ATLAS_H;
 				gx_use(s_img);
 				gx_set_tex(u_img_tex, s_icons);
-				quad(u_img_scale, ix, iy, ix + ICON, iy + ICON, u, v, u + (float)ICON / ATLAS, v + (float)ICON / ATLAS);
+				quad(u_img_scale, ix, iy, ix + ICON, iy + ICON, u, v, u + (float)ICON / ATLAS, v + (float)ICON / ATLAS_H);
 			} else { // no icon: a plain tile
 				fill(ix, iy, ix + ICON, iy + ICON, 0.16f, 0.18f, 0.26f, 1);
 				text(ix + (ICON - 3 * FONT_W * 1.5f) / 2, iy + ICON / 2 - 12, 1.5f, "PS1", 0.5f, 0.55f, 0.7f, 1);
 			}
 			char l1[20], l2[20];
 			grid_name(g->name, l1, l2);
-			text(cx + (CW - (float)strlen(l1) * FONT_W) / 2, iy + ICON + 8, 1, l1, 1, 1, 1, 1);
-			text(cx + (CW - (float)strlen(l2) * FONT_W) / 2, iy + ICON + 26, 1, l2, 1, 1, 1, 1);
+			text(cx + (CW - strlen(l1) * FONT_W * TS) / 2, iy + ICON + 4, TS, l1, 1, 1, 1, 1);
+			text(cx + (CW - strlen(l2) * FONT_W * TS) / 2, iy + ICON + 22, TS, l2, 1, 1, 1, 1);
 		}
 		if (s_ng) {
 			char h[140];
-			snprintf(h, sizeof(h), "%.110s", s_games[sel].name);
-			text(24, 500, 1, h, 0.85f, 0.9f, 1, 1);
+			snprintf(h, sizeof(h), "%.96s", s_games[sel].name);
+			text(24, 493, TS, h, 0.85f, 0.9f, 1, 1);
 		}
-		text(24, 524, 1, "X start game   START settings   L/R page   in game: tap the screen for the pause menu", 0.6f, 0.65f, 0.75f, 1);
+		text(24, 517, TS, "X start game   START settings   L/R page   in game: tap the screen for the pause menu", 0.6f, 0.65f, 0.75f, 1);
 		gx_end();
 		gx_swap();
 	}
