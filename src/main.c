@@ -328,15 +328,24 @@ static void audio_sample(int16_t l, int16_t r)
 int vitaCompanionKernelGetPlayer2(void);
 static SceCtrlData s_pads[2];
 extern int padAnalogMode(unsigned int index);
+static unsigned shoulders(unsigned b) // L and R of the plain calls to L1 and R1
+{
+	return (b & ~(SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) | (b & SCE_CTRL_LTRIGGER ? SCE_CTRL_L1 : 0) | (b & SCE_CTRL_RTRIGGER ? SCE_CTRL_R1 : 0);
+}
 static void input_poll(void)
 {
-	sceCtrlPeekBufferPositive(0, &s_pads[0], 1);
+	// the "2" calls tell the console's L and R (L1/R1) from a pad's L2/R2, and have L3 and R3: a pad over Bluetooth or the
+	// PC's, through vitacompanion
+	if (sceCtrlPeekBufferPositive2(0, &s_pads[0], 1) < 0) {
+		sceCtrlPeekBufferPositive(0, &s_pads[0], 1);
+		s_pads[0].buttons = shoulders(s_pads[0].buttons);
+	}
 	if (sceCtrlPeekBufferPositiveExt2(1, &s_pads[1], 1) < 0) {
 		memset(&s_pads[1], 0, sizeof(s_pads[1]));
 		s_pads[1].lx = s_pads[1].ly = s_pads[1].rx = s_pads[1].ry = 128;
 	}
 	const int p2 = vitaCompanionKernelGetPlayer2(); // (from the PC, through vitacompanion; an error without it)
-	if (p2 > 0) s_pads[1].buttons |= (unsigned)p2;
+	if (p2 > 0) s_pads[1].buttons |= shoulders((unsigned)p2);
 	for (int i = 0; i < 2; i++) {
 		SceCtrlData *p = &s_pads[i];
 		if (padAnalogMode(i)) continue;
@@ -370,11 +379,13 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index, unsig
 		case RETRO_DEVICE_ID_JOYPAD_RIGHT: return !!(b & SCE_CTRL_RIGHT);
 		case RETRO_DEVICE_ID_JOYPAD_START: return !!(b & SCE_CTRL_START);
 		case RETRO_DEVICE_ID_JOYPAD_SELECT: return !!(b & SCE_CTRL_SELECT);
-		// L1/R1 on L/R; L2/R2 = L/R with SELECT held (the Vita has no second pair)
-		case RETRO_DEVICE_ID_JOYPAD_L: return (b & SCE_CTRL_LTRIGGER) && !(b & SCE_CTRL_SELECT);
-		case RETRO_DEVICE_ID_JOYPAD_R: return (b & SCE_CTRL_RTRIGGER) && !(b & SCE_CTRL_SELECT);
-		case RETRO_DEVICE_ID_JOYPAD_L2: return (b & SCE_CTRL_LTRIGGER) && (b & SCE_CTRL_SELECT);
-		case RETRO_DEVICE_ID_JOYPAD_R2: return (b & SCE_CTRL_RTRIGGER) && (b & SCE_CTRL_SELECT);
+		// L1/R1 on L/R; L2/R2 = a pad's own, or L/R with SELECT held (the Vita has no second pair)
+		case RETRO_DEVICE_ID_JOYPAD_L: return (b & SCE_CTRL_L1) && !(b & SCE_CTRL_SELECT);
+		case RETRO_DEVICE_ID_JOYPAD_R: return (b & SCE_CTRL_R1) && !(b & SCE_CTRL_SELECT);
+		case RETRO_DEVICE_ID_JOYPAD_L2: return (b & SCE_CTRL_LTRIGGER) || ((b & SCE_CTRL_L1) && (b & SCE_CTRL_SELECT));
+		case RETRO_DEVICE_ID_JOYPAD_R2: return (b & SCE_CTRL_RTRIGGER) || ((b & SCE_CTRL_R1) && (b & SCE_CTRL_SELECT));
+		case RETRO_DEVICE_ID_JOYPAD_L3: return !!(b & SCE_CTRL_L3);
+		case RETRO_DEVICE_ID_JOYPAD_R3: return !!(b & SCE_CTRL_R3);
 		}
 		return 0;
 	}
