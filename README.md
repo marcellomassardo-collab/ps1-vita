@@ -19,6 +19,8 @@ core (linked in directly through its libretro entry points, no RetroArch).
 - Renderer on the Vita GPU (sceGxm): the PS1 VRAM lives in a GPU render
   target at up to 2x (native Vita resolution), with an automatic resolution
   (2x, 1.5x, 1.25x, 1x) that keeps 60 fps.
+  A file `ux0:data/ps1v/saves/<game>.res` with 0, 1, 2 or 3 fixes the
+  resolution of that game (0 = 2x ... 3 = 1x).
 - PGXP (exact vertex positions), bilinear / anisotropic texture filter;
   4-bit textures are decoded once into a cache and filtered by the GPU
   itself. Bilinear switches off by itself in scenes that would drop frames.
