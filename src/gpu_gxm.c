@@ -59,6 +59,8 @@ static const char *vs_prim_body =
 	"#endif\n"
 	"#if WIN\n"
 	"  , float4 out vWin : TEXCOORD3\n"
+	"#elif CLAMP\n"
+	"  , half4 out vWin : TEXCOORD3\n"
 	"#endif\n"
 	"#if CLIP\n"
 	"  , float3 out vPos : TEXCOORD4\n"
@@ -71,7 +73,7 @@ static const char *vs_prim_body =
 	"#if KIND\n"
 	"  vTp = tp; vVp = position.xy;\n"
 	"#endif\n"
-	"#if WIN\n"
+	"#if WIN || CLAMP\n"
 	"  vWin = win;\n"
 	"#endif\n"
 	"#if CLIP\n"
@@ -105,6 +107,10 @@ static const char *fs_prim_body =
 	// one texel (integer texture coordinates): rgb, a = bit 15 (1 semi-transparent), -1 = transparent (raw 0x0000)
 	"float4 texel(sampler2D vram, float2 uv, float4 vTp, float4 vWin)\n"
 	"{\n"
+	"#if KIND == 4 && SPR && !WIN && !BILIN\n"
+	"  float4 s_ = tex2D(vram, (uv + 0.5) * (1.0 / 256.0));\n" // (whole uv, the page wraps by itself: no decode arithmetic)
+	"  return float4(s_.rgb, s_.a < 0.5 ? -1.0 : (s_.a < 0.998 ? 1.0 : 0.0));\n"
+	"#endif\n"
 	"  uv = uv - 256.0 * floor(uv * (1.0 / 256.0));\n"
 	"#if WIN == 1\n"
 	// tiles of a power-of-two size (the usual mask): u mod size + offset. (u + 0.5): u is a whole texel, so the
@@ -144,12 +150,14 @@ static const char *fs_prim_body =
 	"float4 main(float2 vTex : TEXCOORD0, half4 vCol : TEXCOORD1\n"
 	"#if KIND\n"
 	"  , half4 vTp0 : TEXCOORD2\n"
-	"#if !BILIN\n"
+	"#if !BILIN && !SPR\n"
 	"  , float2 vVp : TEXCOORD5\n"
 	"#endif\n"
 	"#endif\n"
 	"#if WIN\n"
 	"  , float4 vWin : TEXCOORD3\n"
+	"#elif CLAMP\n"
+	"  , half4 vWin0 : TEXCOORD3\n" // (whole texels, -256..512: exact in half, and half the interpolation work)
 	"#endif\n"
 	"#if CLIP\n"
 	"  , float3 vPos3 : TEXCOORD4\n"
@@ -173,8 +181,19 @@ static const char *fs_prim_body =
 	"  float mbit = 0.0;\n"
 	"#else\n"
 	"  float4 vTp = floor((float4)vTp0 + 0.5);\n" // (half: integers up to 2048 exact; rounded against interpolation noise)
-	"#if !WIN\n"
+	"#if !WIN && !CLAMP\n"
 	"  float4 vWin = float4(0.0, 0.0, 0.0, 0.0);\n"
+	"#elif !WIN\n"
+	"  float4 vWin = (float4)vWin0;\n"
+	"#endif\n"
+	// filtered without a texture window: the sample point kept half a texel inside the primitive's own texels (vWin =
+	// u, v min and max), or the filter blends in the next tile of the page: FF9's backgrounds showed a grid at 1.5x
+	"#if CLAMP\n"
+	"#define CL(s) clamp(s, vWin.xy + 0.5, max(vWin.xy + 0.5, vWin.zw - 0.5))\n"
+	"#define CLP(s) clamp(s, vWin.xy, max(vWin.xy, vWin.zw - 1.0))\n"
+	"#else\n"
+	"#define CL(s) (s)\n"
+	"#define CLP(s) (s)\n"
 	"#endif\n"
 	"#if BILIN\n"
 	// (KIND 4 with bilinear always comes from the RGBA cache: the GPU's filter on palette textures blends the indices)
@@ -198,13 +217,13 @@ static const char *fs_prim_body =
 	"  float2 dx = ddx(vTex), dy = ddy(vTex);\n"
 	"  float2 ax = dot(dx, dx) > dot(dy, dy) ? dx : dy;\n"
 	"  float4 ta; float Wa; float4 tb; float Wb;\n"
-	"  BILSAMP(vTex - 0.25 * ax, ta, Wa)\n"
-	"  BILSAMP(vTex + 0.25 * ax, tb, Wb)\n"
+	"  BILSAMP(CL(vTex - 0.25 * ax), ta, Wa)\n"
+	"  BILSAMP(CL(vTex + 0.25 * ax), tb, Wb)\n"
 	"  if (Wa + Wb < 1.0) discard;\n"
 	"  float4 t = (ta * Wa + tb * Wb) / (Wa + Wb);\n"
 	"#else\n"
 	"  float4 t; float W;\n"
-	"  BILSAMP(vTex, t, W)\n"
+	"  BILSAMP(CL(vTex), t, W)\n"
 	"  if (W < 0.5) discard;\n"
 	"#endif\n"
 	"  float semi = t.a > 0.5 ? 1.0 : 0.0;\n"
@@ -213,7 +232,11 @@ static const char *fs_prim_body =
 	// one under the centre truncated: the same for 1:1 sprites, but a sky polygon with u going 208 -> 209 (two colours of
 	// a palette) showed 208 nearly everywhere: sand-coloured holes in Tekken 3's sky. (vVp: the PS1 position, for the change
 	// per PS1 pixel at any scale and either axis direction)
-	"  float4 t = texel(vram, floor(vTex - 0.5 * (ddx(vTex) / ddx(vVp.x) + ddy(vTex) / ddy(vVp.y)) + 0.5), vTp, vWin);\n"
+	"#if SPR\n"
+	"  float4 t = texel(vram, CLP(floor(vTex)), vTp, vWin);\n"
+	"#else\n"
+	"  float4 t = texel(vram, CLP(floor(vTex - 0.5 * (ddx(vTex) / ddx(vVp.x) + ddy(vTex) / ddy(vVp.y)) + 0.5)), vTp, vWin);\n"
+	"#endif\n"
 	"  if (t.a < 0.0) discard;\n"
 	"  float semi = t.a;\n"
 	"#endif\n"
@@ -255,7 +278,7 @@ typedef struct {
 	GxParam vram, area, cfg, vlin; // (vlin: kind 4 with bilinear, the decoded texture with the GPU's filter)
 	int failed;
 } PrimProg;
-static PrimProg s_pp[5][3][5][2][3][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask][bilinear: 0 no, 1 bilinear, 2 anisotropic]
+static PrimProg s_pp[5][3][5][2][4][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask, 3 none and a sprite][bilinear: 0 no, 1 bilinear, 2 anisotropic]
 static GxProg *s_blit;
 static GxParam s_blit_src, s_blit_cfg;
 
@@ -263,10 +286,14 @@ unsigned gxr_compile_us; // time spent compiling programs (the first use of each
 static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int bil)
 {
 	PrimProg *pp = &s_pp[kind][filt][blend][clip][win][bil];
+	// (a sprite maps its texels 1:1 and straight: the texel under the pixel's centre, without the corner rule's derivatives)
+	const int spr = win == 3;
+	if (spr) win = 0;
 	if (!pp->p) {
 		static char src[8192], vsrc[2048]; // (the fragment body is ~3.7 KB)
-		snprintf(src, sizeof(src), "#define KIND %d\n#define FILT %d\n#define CLIP %d\n#define WIN %d\n#define FLAT %d\n#define BILIN %d\n%s", kind, filt, clip, win, gxr_test_flat, bil, fs_prim_body);
-		snprintf(vsrc, sizeof(vsrc), "#define KIND %d\n#define CLIP %d\n#define WIN %d\n%s", kind, clip, win, vs_prim_body);
+		snprintf(src, sizeof(src), "#define KIND %d\n#define FILT %d\n#define CLIP %d\n#define WIN %d\n#define FLAT %d\n#define BILIN %d\n#define CLAMP %d\n#define SPR %d\n%s", kind, filt, clip, win, gxr_test_flat, bil, kind && !win && (!spr || bil), spr, fs_prim_body);
+		// (a point-sampled sprite needs no clamp: its pixel centres are inside it, and it takes the texel under the centre)
+		snprintf(vsrc, sizeof(vsrc), "#define KIND %d\n#define CLIP %d\n#define WIN %d\n#define CLAMP %d\n%s", kind, clip, win, kind && !win && (!spr || bil), vs_prim_body);
 		GxAttr a[5] = {
 			{ "position", SCE_GXM_ATTRIBUTE_FORMAT_F32, 3, 0 },
 			{ "texcoord", SCE_GXM_ATTRIBUTE_FORMAT_S16, 2, 12 },
@@ -275,6 +302,7 @@ static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int
 		int na = 3; // (the attributes a variant doesn't read are dropped by the compiler)
 		if (kind) a[na++] = (GxAttr){ "tp", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 20 };
 		if (win) a[na++] = (GxAttr){ "win", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 28 };
+		else if (kind && (!spr || bil)) a[na++] = (GxAttr){ "win", SCE_GXM_ATTRIBUTE_FORMAT_S16, 4, 28 }; // (the clamp rectangle: signed, flipped sprites go below 0)
 		static const int bl[5] = { GX_BLEND_NONE, GX_BLEND_PSX_HALF, GX_BLEND_PSX_ADD, GX_BLEND_PSX_SUB, GX_BLEND_PSX_MASK };
 		if (pp->failed)
 			return NULL;
@@ -344,7 +372,7 @@ static void batch_flush(void)
 			gx_set_tex(pp->vlin, s_cur.ctex + 1); // (the same texels, linear filter: TcEnt.t[1], RGBA cache only)
 		gx_draw(SCE_GXM_PRIMITIVE_TRIANGLES, v, gx_seq_indices(s_nv), s_nv);
 		dbg_draws++;
-		dbg_v[s_cur.clip][s_cur.win] += s_nv;
+		dbg_v[s_cur.clip][s_cur.win == 1 || s_cur.win == 2] += s_nv; // (win 3 = a sprite without a window)
 		dbg_semi += s_cur.blend != B_NONE ? s_nv : 0;
 	}
 	s_nv = 0;
@@ -839,6 +867,7 @@ static int tri_big(const int *ixy, int a, int b, int c)
 	}
 	return 0;
 }
+static int s_in_sprite;
 static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clut, int semi, int raw, const int *ixy)
 {
 	int own[8];
@@ -859,10 +888,16 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	const uint16_t clx = (uint16_t)((clut & 63) * 16), cly = (uint16_t)((clut >> 6) & 511);
 	// (4-bit only: 8-bit decoded textures left black dots in Crash 2's warp room portal, cause not found)
 	// filtered primitives: the RGBA cache (the GPU's own bilinear); the others: native palettes (no decoding at all)
-	const int pbil = !(tex && gxr_bilinear && (gxr_bil_all || pv[0].w != 1.0f)) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
+	int pbil = !(tex && gxr_bilinear && (gxr_bil_all || pv[0].w != 1.0f)) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
 	// (the RGBA cache stays 4-bit only: 8-bit decoded there came out garbled, cause not found; the palette textures are right)
 	const GxTex *ct = !tex || !gxr_tcache || depth > 1 ? NULL : !pbil && gxr_tcpal ? tcp_get(depth, tpage, clx, cly)
 	                : depth == 0 ? tc_get(depth, tpage, clx, cly) : NULL;
+	// a 4-bit page with no decoded copy (rewritten every frame: FF9's text boxes) filtered in the shader came out as a black
+	// grid, at 20 fps: drawn point-sampled instead
+	if (pbil && depth == 0 && !ct) {
+		pbil = 0;
+		if (gxr_tcache && gxr_tcpal) ct = tcp_get(depth, tpage, clx, cly);
+	}
 	s_next_ctex = ct;
 	const int kind = ct ? 4 : tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	uint16_t win[4] = { 0, 0, 0, 0 };
@@ -882,6 +917,18 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		}
 		win[2] = (uint16_t)((ox & mx) * 8);
 		win[3] = (uint16_t)((oy & my) * 8);
+	}
+	if (tex && !winmode) { // the clamp rectangle (CL/CLP in the shader): min texel, and the edge after the last one
+		int umin = 32767, umax = -32768, vmin = 32767, vmax = -32768;
+		for (int i = 0; i < n; i++) {
+			if (pv[i].u < umin) umin = pv[i].u;
+			if (pv[i].u > umax) umax = pv[i].u;
+			if (pv[i].v < vmin) vmin = pv[i].v;
+			if (pv[i].v > vmax) vmax = pv[i].v;
+		}
+		win[0] = (uint16_t)(int16_t)umin; win[1] = (uint16_t)(int16_t)vmin;
+		// (a sprite's u + w is already past its last texel; a polygon's vertices name texels, the last one included)
+		win[2] = (uint16_t)(int16_t)(umax + !s_in_sprite); win[3] = (uint16_t)(int16_t)(vmax + !s_in_sprite);
 	}
 	if (tex && !ct) { // (a decoded texture is a copy: drawing over its VRAM in this scene doesn't matter)
 		int umin = 255, umax = 0, vmin = 255, vmax = 0;
@@ -932,7 +979,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		default: cfg[0] = 1; cfg[1] = 0; cfg[2] = 0.25f; break; // B + F/4
 		}
 		cfg[3] = (float)s_mask_set;
-		batch_state(kind, passes[p][0], passes[p][1], clip, winmode, pbil, cfg, s_area); // (no filtering with a texture window: tiles repeat, and that shader is too big for the compiler)
+		batch_state(kind, passes[p][0], passes[p][1], clip, winmode ? winmode : s_in_sprite && tex ? 3 : 0, pbil, cfg, s_area); // (no filtering with a texture window: tiles repeat, and that shader is too big for the compiler)
 		static const int tri[2][3] = { { 0, 1, 2 }, { 1, 2, 3 } };
 		for (int t = 0; t < n - 2; t++)
 			for (int k = 0; k < 3; k++) {
@@ -995,7 +1042,9 @@ static void draw_sprite(int x, int y, int w, int h, uint32_t col, int tex, int u
 	q[2].x = (float)x; q[2].y = (float)(y + h); q[2].u = u0; q[2].v = v1;
 	q[3].x = (float)(x + w); q[3].y = (float)(y + h); q[3].u = u1; q[3].v = v1;
 	for (int i = 0; i < 4; i++) { q[i].col = col; q[i].w = 1; }
+	s_in_sprite = 1;
 	draw_poly(q, 4, tex, s_tpage, clut, semi, raw, NULL);
+	s_in_sprite = 0;
 }
 
 static void draw_fill(int x, int y, int w, int h, uint32_t col)

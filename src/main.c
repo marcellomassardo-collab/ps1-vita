@@ -1172,6 +1172,21 @@ int main(void)
 		base_name(game, bn, sizeof(bn));
 	snprintf(s_srm, sizeof(s_srm), SAVES "/%s.srm", bn);
 	srm_load();
+	{ // fixed resolution for this game (SAVES/<game>.res: 0 = 2x, 1 = 1.5x, 2 = 1.25x, 3 = 1x): the governor leaves it alone
+		char rp[256];
+		snprintf(rp, sizeof(rp), SAVES "/%s.res", bn);
+		FILE *f = fopen(rp, "r");
+		int l;
+		if (f) {
+			if (fscanf(f, "%d", &l) == 1 && l >= 0 && l < GXR_LEVELS) {
+				gxr_level_max = gxr_start_level = l; // (the renderer starts after this: it reads gxr_start_level)
+				gxr_set_level(l);
+				s_fixres = 1;
+				ps1v_log("fixed resolution for this game: level %d", l);
+			}
+			fclose(f);
+		}
+	}
 
 	s_audio_run = 1;
 	const SceUID at = sceKernelCreateThread("ps1v_audio", audio_thread, 64, 0x4000, 0, 0, NULL);
