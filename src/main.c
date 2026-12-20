@@ -206,6 +206,46 @@ static int s_wide;
 static const char *s_psxclock; // emulated CPU clock (%), set by a 60 fps patch that needs it
 static bool s_opt_update; // 16:9 picture (ps1v_widescreen = the GTE stretch; off when the game has its own widescreen patch)
 #include "gpu_gxm.h"
+// The viewer on the PC (vita_pc) touches ux0:data/vita_pc/vsr every 2 s while its window is open. Then the picture goes out
+// 1:1 as the GPU drew it (made smaller only if it does not fit), and row 0 carries where it is and its shape: the viewer cuts it
+// out for its super resolution, which then enlarges the real picture instead of the squares of a stretched one
+static int s_vsr_w, s_vsr_h, s_vsr_fix; // (the PS1 picture's size, in PS1 pixels: the level that fits the screen 1:1)
+static int vsr_on(void)
+{
+	static int on;
+	static uint64_t last_check, last_change;
+	static SceDateTime seen;
+	const uint64_t now = sceKernelGetProcessTimeWide();
+	if (now - last_check < 1000000u) return on;
+	last_check = now;
+	SceIoStat st;
+	if (sceIoGetstat("ux0:data/vita_pc/vsr", &st) < 0) return on = 0;
+	if (memcmp(&st.st_mtime, &seen, sizeof(seen))) {
+		const int first = !seen.year;
+		seen = st.st_mtime;
+		if (!first) last_change = now, on = 1;
+	}
+	if (on && now - last_change > 6000000u) on = 0; // (the viewer closed: back to the full screen)
+	return on;
+}
+// row 0-1: 80 cells of 4 pixels, white = 1: A5 5A, x y w h (11 bits), shape an:ad (6 bits, 0:0 = the picture's own), sum of the bytes
+static void vsr_mark(int x, int y, int w, int h, int an, int ad)
+{
+	uint8_t b[10];
+	const uint64_t q = ((uint64_t)x << 53) | ((uint64_t)y << 42) | ((uint64_t)w << 31) | ((uint64_t)h << 20) | ((uint64_t)an << 14) | ((uint64_t)ad << 8);
+	b[0] = 0xA5; b[1] = 0x5A; b[9] = 0;
+	for (int i = 0; i < 7; i++) b[2 + i] = (uint8_t)(q >> (56 - 8 * i));
+	for (int i = 0; i < 9; i++) b[9] += b[i];
+	for (int i = 0; i < 80; i++)
+		if (b[i / 8] & (0x80 >> (i % 8))) fill(4.0f * i, 0, 4.0f * i + 4, 2, 1, 1, 1, 1);
+}
+// where the picture goes for the PC: pw x ph pixels, 1:1 if it fits (k = 1), else made smaller to fit
+static void vsr_place(float pw, float ph, float *x0, float *y0, float *x1, float *y1)
+{
+	const float f = pw <= 960 && ph <= 540 ? 1.0f : (960.0f / pw < 540.0f / ph ? 960.0f / pw : 540.0f / ph);
+	const int w = (int)(pw * f), h = (int)(ph * f), x = ((960 - w) / 2) & ~1, y = ((544 - h) / 2) & ~1;
+	*x0 = (float)x; *y0 = (float)(y < 2 ? 2 : y); *x1 = *x0 + w; *y1 = *y0 + h;
+}
 static void draw_game(void)
 {
 	const float bw = s_wide ? 960.0f : 544.0f * 4.0f / 3.0f, bx = (960.0f - bw) / 2.0f;
@@ -216,6 +256,14 @@ static void draw_game(void)
 		const float kx = bw / fw, ky = 544.0f / fh;
 		gx_use(s_vramp);
 		gx_set_tex(u_vram_tex, vt);
+		if (vsr_on()) { // (the VRAM texture is scaled: vt->w / 1024 of its pixels for each PS1 one across, vt->h / 512 down)
+			s_vsr_w = (int)w; s_vsr_h = (int)h;
+			float x0, y0, x1, y1;
+			vsr_place(w * vt->w / 1024.0f, h * vt->h / 512.0f, &x0, &y0, &x1, &y1);
+			quad(u_vram_scale, x0, y0, x1, y1, sx / 1024.0f, sy / 512.0f, (sx + w) / 1024.0f, (sy + h) / 512.0f);
+			vsr_mark((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), s_wide ? 16 : 4, s_wide ? 9 : 3);
+			return;
+		}
 		quad(u_vram_scale, bx + ox * kx, oy * ky, bx + (ox + w) * kx, (oy + h) * ky, sx / 1024.0f, sy / 512.0f, (sx + w) / 1024.0f, (sy + h) / 512.0f);
 		return;
 	}
@@ -225,6 +273,13 @@ static void draw_game(void)
 	const float vw = 544.0f * 4.0f / 3.0f, vx = (960.0f - vw) / 2.0f;
 	gx_use(s_img);
 	gx_set_tex(u_img_tex, t);
+	if (vsr_on()) {
+		float x0, y0, x1, y1;
+		vsr_place((float)s_fw, (float)s_fh, &x0, &y0, &x1, &y1);
+		quad(u_img_scale, x0, y0, x1, y1, 0, 0, (float)s_fw / t->w, (float)s_fh / t->h);
+		vsr_mark((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), 4, 3);
+		return;
+	}
 	quad(u_img_scale, vx, 0, vx + vw, 544, 0, 0, (float)s_fw / t->w, (float)s_fh / t->h);
 }
 
@@ -1237,6 +1292,23 @@ int main(void)
 				} else
 					tall_n = 0;
 			}
+			{ // the viewer on the PC open
+				static int saved = -1;
+				// fixed 2x (1x if 2x doesn't fit the 960x544 screen): what the GPU draws goes out as it is, never stretched here,
+				// at a whole size (at 1.5x the 2D pictures get pixels of two widths, the uneven squares super resolution sharpens);
+				// the regulator doesn't move it (s_vsr_fix)
+				if (vsr_on() && s_vsr_w > 0 && !s_fixres) { // (a game's own fixed resolution, saves/<game>.res, wins)
+					const int fits2 = gxr_level_scale(0, 0) * s_vsr_w <= 960.5f && gxr_level_scale(0, 1) * s_vsr_h <= 540.5f;
+					if (saved < 0) saved = gxr_level_max;
+					const int m = fits2 ? 0 : GXR_LEVELS - 1;
+					gxr_level_max = m; s_vsr_fix = 1;
+					if (gxr_level != m) { gxr_set_level(m); s_gov_calm = sceKernelGetProcessTimeWide() + 1000000; }
+				} else if (saved >= 0) {
+					s_vsr_fix = 0;
+					gxr_level_max = saved; // (the viewer closed: the levels as before; the regulator goes back up by itself)
+					saved = -1;
+				}
+			}
 		}
 		frame++;
 		if ((frame & 63) == 0)
@@ -1291,7 +1363,7 @@ int main(void)
 						slow = fast = 0;
 					}
 				}
-				if (s_fixres || t < calm || t < s_gov_calm) // (the second after a change or the menu: its own hitch doesn't count)
+				if (s_fixres || s_vsr_fix || t < calm || t < s_gov_calm) // (the second after a change or the menu: its own hitch doesn't count)
 					slow = fast = 0;
 				else if (slow >= 1 && gxr_bilinear) {
 					// texture smoothing follows the scene: off at the first slow half-second (it costs nothing to switch, unlike

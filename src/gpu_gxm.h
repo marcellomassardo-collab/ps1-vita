@@ -6,6 +6,7 @@ void gxr_sw_frame(void);
 #define GXR_LEVELS 4 // 2x 1.5x 1.25x 1x
 extern int gxr_level, gxr_level_max, gxr_start_level; // (start: the best level chosen in the pause menu, file lvl)
 int gxr_set_level(int l);
+float gxr_level_scale(int l, int y);
 int gxr_want_tall(void), gxr_is_tall(void); void gxr_set_tall(int tall); // (480-line modes: 1x high targets)
 void gxr_sync_all(void);
 void gxr_state_loaded(void);

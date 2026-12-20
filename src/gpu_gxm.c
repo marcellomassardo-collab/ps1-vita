@@ -184,7 +184,9 @@ static const char *fs_prim_body =
 	"#if !WIN && !CLAMP\n"
 	"  float4 vWin = float4(0.0, 0.0, 0.0, 0.0);\n"
 	"#elif !WIN\n"
-	"  float4 vWin = (float4)vWin0;\n"
+	// (rounded: interpolated in half precision the bounds arrive a hair under the integer, 207.9 for 208, and a clamp
+	// to that picked the texel before: sand-coloured patches in Tekken 3's sky, u = 208 read as 207)
+	"  float4 vWin = floor((float4)vWin0 + 0.5);\n"
 	"#endif\n"
 	// filtered without a texture window: the sample point kept half a texel inside the primitive's own texels (vWin =
 	// u, v min and max), or the filter blends in the next tile of the page: FF9's backgrounds showed a grid at 1.5x
@@ -1640,6 +1642,8 @@ int gxr_set_level(int l)
 	return l;
 }
 
+// how many render target pixels per PS1 one at level l, across (y = 0) or down (y = 1; the tall targets of the 480-line modes are 1x high)
+float gxr_level_scale(int l, int y) { return y && s_tall ? 1.0f : k_scale[l < 0 ? 0 : l >= GXR_LEVELS ? GXR_LEVELS - 1 : l]; }
 // the 480-line modes on the tall targets (between frames; the main loop asks when the display has changed for a while)
 int gxr_want_tall(void) { return s_disp.valid && s_disp.vres > 256; }
 int gxr_is_tall(void) { return s_tall; }
