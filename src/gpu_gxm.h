@@ -13,5 +13,6 @@ void gxr_state_loaded(void);
 void gxr_state_reload(void);
 int gxr_hw_frame(void);
 void gxr_end_frame(int *splits, int *scenes);
+int gxr_native_frame(uint32_t *dst, int stride, int maxw, int maxh, int *pw, int *ph); // (an uploaded picture, its exact pixels, for the super resolution mode)
 int gxr_display(const GxTex **tex, float *sx, float *sy, float *w, float *h, float *ox, float *oy, float *fw, float *fh);
 #endif
