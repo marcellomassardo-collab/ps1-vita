@@ -105,6 +105,7 @@ static GxParam u_vram_scale, u_vram_tex, u_img_scale, u_img_tex, u_txt_scale, u_
 #define NTEX 3
 static GxTex *s_tex[NTEX], *s_font;
 static int s_cur = 0, s_fw = 320, s_fh = 240, s_have = 0;
+static GxTex *s_ntex[2]; static int s_ncur; // (uploaded pictures 1:1 for the super resolution mode: two, the GPU may still read the other)
 static int s_xrgb = 0; // core pixel format: 1 = XRGB8888, 0 = RGB565
 
 static const char *vs_img =
@@ -147,6 +148,8 @@ static void video_init(void)
 	{ const uint16_t q[6] = { 0, 1, 2, 1, 3, 2 }; memcpy(s_quad_idx, q, sizeof(q)); }
 	for (int i = 0; i < NTEX; i++)
 		s_tex[i] = gx_tex(1024, 512, GX_RGBA8, 1, 0); // bilinear; up to the core's enhanced 2x resolution
+	for (int i = 0; i < 2; i++)
+		s_ntex[i] = gx_tex(1024, 512, GX_RGBA8, 1, 0);
 	s_font = gx_tex(FCW * 96, FCH, GX_L8, 1, 0);
 	if (s_font) {
 		memset(s_font->data, 0, s_font->stride * FCH);
@@ -228,7 +231,7 @@ static int vsr_on(void)
 	if (on && now - last_change > 6000000u) on = 0; // (the viewer closed: back to the full screen)
 	return on;
 }
-// row 0-1: 80 cells of 4 pixels, white = 1: A5 5A, x y w h (11 bits), shape an:ad (6 bits, 0:0 = the picture's own), sum of the bytes
+// row 0-1: 80 cells of 4 pixels, dark gray = 1: A5 5A, x y w h (11 bits), shape an:ad (6 bits, 0:0 = the picture's own), sum of the bytes
 static void vsr_mark(int x, int y, int w, int h, int an, int ad)
 {
 	uint8_t b[10];
@@ -237,7 +240,7 @@ static void vsr_mark(int x, int y, int w, int h, int an, int ad)
 	for (int i = 0; i < 7; i++) b[2 + i] = (uint8_t)(q >> (56 - 8 * i));
 	for (int i = 0; i < 9; i++) b[9] += b[i];
 	for (int i = 0; i < 80; i++)
-		if (b[i / 8] & (0x80 >> (i % 8))) fill(4.0f * i, 0, 4.0f * i + 4, 2, 1, 1, 1, 1);
+		if (b[i / 8] & (0x80 >> (i % 8))) fill(4.0f * i, 0, 4.0f * i + 4, 2, 0.25f, 0.25f, 0.25f, 1); // (dark gray: easy on the OLED)
 }
 // where the picture goes for the PC: pw x ph pixels, 1:1 if it fits (k = 1), else made smaller to fit
 static void vsr_place(float pw, float ph, float *x0, float *y0, float *x1, float *y1)
@@ -259,6 +262,18 @@ static void draw_game(void)
 		if (vsr_on()) { // (the VRAM texture is scaled: vt->w / 1024 of its pixels for each PS1 one across, vt->h / 512 down)
 			s_vsr_w = (int)w; s_vsr_h = (int)h;
 			float x0, y0, x1, y1;
+			GxTex *nt = s_ntex[s_ncur ^ 1]; int nw, nh;
+			if (nt && s_img && gxr_native_frame((uint32_t *)nt->data, nt->stride / 4, nt->w - 1, nt->h - 1, &nw, &nh)) {
+				// (an uploaded picture, from its own exact pixels, grown smooth (bilinear) to the 3D's size: super resolution
+				// works only from about 360 lines, so 1:1 (240) turned it off, and the scaled VRAM had it grown in squares)
+				s_ncur ^= 1;
+				vsr_place(nw * vt->w / 1024.0f, nh * vt->h / 512.0f, &x0, &y0, &x1, &y1);
+				gx_use(s_img);
+				gx_set_tex(u_img_tex, nt);
+				quad(u_img_scale, x0, y0, x1, y1, 0, 0, (float)nw / nt->w, (float)nh / nt->h);
+				vsr_mark((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), s_wide ? 16 : 4, s_wide ? 9 : 3);
+				return;
+			}
 			vsr_place(w * vt->w / 1024.0f, h * vt->h / 512.0f, &x0, &y0, &x1, &y1);
 			quad(u_vram_scale, x0, y0, x1, y1, sx / 1024.0f, sy / 512.0f, (sx + w) / 1024.0f, (sy + h) / 512.0f);
 			vsr_mark((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), s_wide ? 16 : 4, s_wide ? 9 : 3);
@@ -275,7 +290,8 @@ static void draw_game(void)
 	gx_set_tex(u_img_tex, t);
 	if (vsr_on()) {
 		float x0, y0, x1, y1;
-		vsr_place((float)s_fw, (float)s_fh, &x0, &y0, &x1, &y1);
+		const float k = s_fh < 360 ? 2.0f : 1.0f; // (super resolution works only from about 360 lines: grown smooth to twice first)
+		vsr_place(s_fw * k, s_fh * k, &x0, &y0, &x1, &y1);
 		quad(u_img_scale, x0, y0, x1, y1, 0, 0, (float)s_fw / t->w, (float)s_fh / t->h);
 		vsr_mark((int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0), 4, 3);
 		return;
@@ -1298,9 +1314,12 @@ int main(void)
 				// at a whole size (at 1.5x the 2D pictures get pixels of two widths, the uneven squares super resolution sharpens);
 				// the regulator doesn't move it (s_vsr_fix)
 				if (vsr_on() && s_vsr_w > 0 && !s_fixres) { // (a game's own fixed resolution, saves/<game>.res, wins)
-					const int fits2 = gxr_level_scale(0, 0) * s_vsr_w <= 960.5f && gxr_level_scale(0, 1) * s_vsr_h <= 540.5f;
+					// (with bilinear everything the 2D pictures are smooth at any size: then the largest level that fits, 1.5x for a
+					// 512-wide picture instead of 1x; point-sampled, only the whole sizes)
+					int m = GXR_LEVELS - 1;
+					for (int l = 0; l < GXR_LEVELS - 1; l++)
+						if ((l == 0 || gxr_bil_all) && gxr_level_scale(l, 0) * s_vsr_w <= 960.5f && gxr_level_scale(l, 1) * s_vsr_h <= 540.5f) { m = l; break; }
 					if (saved < 0) saved = gxr_level_max;
-					const int m = fits2 ? 0 : GXR_LEVELS - 1;
 					gxr_level_max = m; s_vsr_fix = 1;
 					if (gxr_level != m) { gxr_set_level(m); s_gov_calm = sceKernelGetProcessTimeWide() + 1000000; }
 				} else if (saved >= 0) {

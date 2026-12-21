@@ -40,6 +40,7 @@ static int s_splits, s_scenes_frame;
 unsigned long long gxr_t_cmd, gxr_t_flush;
 static unsigned dbg_v[2][2], dbg_semi, dbg_pmem, dbg_phash;
 static unsigned dbg_lists, dbg_prims, dbg_blits, dbg_draws, dbg_cut, dbg_frames;
+static unsigned s_fprims; // (polygons and sprites since the last display change: 0 = a picture only uploaded)
 
 static int s_area[4] = { 0, 0, 1024, 512 }; // draw area [x0, y0, x1, y1)
 static int s_offx, s_offy;
@@ -109,7 +110,7 @@ static const char *fs_prim_body =
 	"{\n"
 	"#if KIND == 4 && SPR && !WIN && !BILIN\n"
 	"  float4 s_ = tex2D(vram, (uv + 0.5) * (1.0 / 256.0));\n" // (whole uv, the page wraps by itself: no decode arithmetic)
-	"  return float4(s_.rgb, s_.a < 0.5 ? -1.0 : (s_.a < 0.998 ? 1.0 : 0.0));\n"
+	"  return float4(s_.rgb, step(0.5, s_.a) * (2.0 - step(0.998, s_.a)) - 1.0);\n"
 	"#endif\n"
 	"  uv = uv - 256.0 * floor(uv * (1.0 / 256.0));\n"
 	"#if WIN == 1\n"
@@ -139,12 +140,14 @@ static const char *fs_prim_body =
 	"  float qx = floor(uv.x * 0.25); float sub = uv.x - qx * 4.0;\n"
 	"  float ux = qx * 4.0 + (sub < 1.5 ? (sub < 0.5 ? 0.0 : 1.0) : (sub < 2.5 ? 2.0 : 3.0));\n"
 	"  float4 t = tex2D(vram, (float2(ux, floor(uv.y + 0.5)) + 0.5) * (1.0 / 256.0));\n" // (repeat: the page wraps, as u and v do)
-	"  return float4(t.rgb, t.a < 0.5 ? -1.0 : (t.a < 0.998 ? 1.0 : 0.0));\n"
+	"  return float4(t.rgb, step(0.5, t.a) * (2.0 - step(0.998, t.a)) - 1.0);\n"
 	"#else\n"
 	"  float4 t = fetch(vram, vTp.xy + uv);\n"
 	"#endif\n"
-	"  float m = t.a > 0.5 ? 1.0 : 0.0;\n"
-	"  return float4(t.rgb, (m < 0.5 && t.r + t.g + t.b < 0.5 / 31.0) ? -1.0 : m);\n"
+	// the transparency code by arithmetic only (step), no selects: written as (...) ? -1.0 : m the Vita compiler gave 3 of
+	// each 2x2 pixels a black texel at 2x (a grid of dots over FF9's 15-bit pictures, over Tomb Raider's text and walls)
+	"  float m = step(0.5, t.a);\n"
+	"  return float4(t.rgb, m - (1.0 - m) * (1.0 - step(0.5 / 31.0, t.r + t.g + t.b)));\n"
 	"}\n"
 	"#endif\n"
 	"float4 main(float2 vTex : TEXCOORD0, half4 vCol : TEXCOORD1\n"
@@ -204,14 +207,14 @@ static const char *fs_prim_body =
 	// filtered alpha is the covered share and rgb / alpha the average of the covered texels (as the shader version below);
 	// the semi-transparency flag from the nearest texel (the same memory with point sampling)
 	"#define BILSAMP(ST, T, WW) { float4 c_ = tex2D(vlin, (ST) * (1.0 / 256.0)); float pa_ = tex2D(vram, (ST) * (1.0 / 256.0)).a; \\\n"
-	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), (pa_ > 0.5 && pa_ < 0.998) ? 1.0 : 0.0); }\n"
+	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), step(0.5, pa_) * (1.0 - step(0.998, pa_))); }\n"
 	"#else\n"
 	// bilinear between the 4 texels around (transparent ones left out; less than half covered = transparent)
 	"#define BILSAMP(ST, T, WW) { float2 st_ = (ST) - 0.5; float2 b0 = floor(st_); float2 f = st_ - b0; \\\n"
 	"  float4 t00 = texel(vram, b0, vTp, vWin); float4 t10 = texel(vram, b0 + float2(1.0, 0.0), vTp, vWin); \\\n"
 	"  float4 t01 = texel(vram, b0 + float2(0.0, 1.0), vTp, vWin); float4 t11 = texel(vram, b0 + float2(1.0, 1.0), vTp, vWin); \\\n"
 	"  float4 wv = float4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y); \\\n"
-	"  wv *= float4(t00.a >= 0.0 ? 1.0 : 0.0, t10.a >= 0.0 ? 1.0 : 0.0, t01.a >= 0.0 ? 1.0 : 0.0, t11.a >= 0.0 ? 1.0 : 0.0); \\\n"
+	"  wv *= float4(step(0.0, t00.a), step(0.0, t10.a), step(0.0, t01.a), step(0.0, t11.a)); \\\n"
 	"  WW = wv.x + wv.y + wv.z + wv.w; T = (t00 * wv.x + t10 * wv.y + t01 * wv.z + t11 * wv.w) / max(WW, 0.0001); }\n"
 	"#endif\n"
 	"#if BILIN == 2\n"
@@ -228,7 +231,7 @@ static const char *fs_prim_body =
 	"  BILSAMP(CL(vTex), t, W)\n"
 	"  if (W < 0.5) discard;\n"
 	"#endif\n"
-	"  float semi = t.a > 0.5 ? 1.0 : 0.0;\n"
+	"  float semi = step(0.5, t.a);\n"
 	"#else\n"
 	// the PS1 takes the texel nearest to the value at the pixel's corner (half a texel added, Mednafen-exact), not the
 	// one under the centre truncated: the same for 1:1 sprites, but a sky polygon with u going 208 -> 209 (two colours of
@@ -964,6 +967,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		if (pv[i].y > maxy) maxy = pv[i].y;
 	}
 	dbg_prims++;
+	s_fprims++;
 	if (maxx < s_area[0] || maxy < s_area[1] || minx >= s_area[2] || miny >= s_area[3]) {
 		dbg_cut++;
 		return;
@@ -1540,10 +1544,36 @@ out:
 // ------------------------------------------------------------------ frontend side
 
 unsigned gxr_game_frames; // (display address changes: the pictures the game itself makes; a 30 fps game shows each twice)
+// a picture the game only uploaded (no polygon or sprite drawn since the last one: 15-bit movies, pictures shown whole):
+// the super resolution mode sends it 1:1 from gpulib's copy, not grown in the scaled VRAM first (2 in a row to start)
+static int s_upl_run;
+int gxr_native_frame(uint32_t *dst, int stride, int maxw, int maxh, int *pw, int *ph)
+{
+	if (s_upl_run < 2 || !s_hw_frame || !s_disp.valid || !gpu.vram || (gpu.status & PSX_GPU_STATUS_RGB24))
+		return 0;
+	const int w = s_disp.w < maxw ? s_disp.w : maxw, h = s_disp.h < maxh ? s_disp.h : maxh;
+	if (w <= 0 || h <= 0)
+		return 0;
+	for (int y = 0; y < h; y++) {
+		const uint16_t *s = gpu.vram + ((s_disp.sy + y) & 511) * 1024;
+		uint32_t *d = dst + y * stride;
+		for (int x = 0; x < w; x++) {
+			const uint32_t c = s[(s_disp.sx + x) & 1023], r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
+			d[x] = ((r << 3 | r >> 2) << 16) | ((g << 3 | g >> 2) << 8) | (b << 3 | b >> 2);
+		}
+		if (w < maxw) d[w] = d[w - 1]; // (the bilinear filter reads one past the edge)
+	}
+	if (h < maxh) memcpy(dst + h * stride, dst + (h - 1) * stride, (w < maxw ? w + 1 : w) * 4);
+	*pw = w; *ph = h;
+	return 1;
+}
 void ps1v_gpu_flip(int src_x, int src_y, int x, int y, int w, int h, int hres, int vres)
 {
-	if (src_x != s_disp.sx || src_y != s_disp.sy)
+	if (src_x != s_disp.sx || src_y != s_disp.sy) {
 		gxr_game_frames++;
+		s_upl_run = s_fprims ? 0 : s_upl_run + 1;
+		s_fprims = 0;
+	}
 	s_disp.sx = src_x; s_disp.sy = src_y;
 	s_disp.x = x; s_disp.y = y; s_disp.w = w; s_disp.h = h;
 	s_disp.hres = hres; s_disp.vres = vres;
