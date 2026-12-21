@@ -815,7 +815,7 @@ typedef struct {
 } PV;
 
 // exact projected vertices recorded by the GTE (gte.c pgxp_put)
-typedef struct { uint32_t key, frame; float x, y, z; } PS1VPgxp;
+typedef struct { uint32_t key, frame, seq; float x, y, z; } PS1VPgxp; // (same as in the core, gte.c)
 PS1VPgxp ps1v_pgxp[16384]; // (4096 filled up in busy scenes: neighbours fell back to whole pixels, gaps)
 uint32_t ps1v_pgxp_frame = 1;
 // PGXP memory mode: the GTE screen registers stored to RAM (SWC2) keep their exact value by address; the GPU reads
@@ -828,6 +828,7 @@ extern PS1VMem ps1v_pmem[PGXP_MEM]; // (in the core, gte.c: its store hook is ca
 uint8_t *ps1v_ram; // (set by the core: psxmem.c)
 int ps1v_pgxp_mem = 1;
 int gxr_pgxp = 1;
+static int s_depth_by_pos; // (this polygon's depth came by position: perspective, but no bilinear, which costs: FF9 59 -> 50 fps)
 int gxr_bilinear = 1; // 3D polygons (exact depth known): bilinear texture filtering
 int gxr_bil_all; // ... and every textured primitive (2D backgrounds, sprites, text too)
 int gxr_aniso; // 3D polygons: anisotropic (2 bilinear taps) instead of bilinear
@@ -893,7 +894,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	const uint16_t clx = (uint16_t)((clut & 63) * 16), cly = (uint16_t)((clut >> 6) & 511);
 	// (4-bit only: 8-bit decoded textures left black dots in Crash 2's warp room portal, cause not found)
 	// filtered primitives: the RGBA cache (the GPU's own bilinear); the others: native palettes (no decoding at all)
-	int pbil = !(tex && gxr_bilinear && (gxr_bil_all || pv[0].w != 1.0f)) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
+	int pbil = !(tex && gxr_bilinear && (gxr_bil_all || (pv[0].w != 1.0f && !s_depth_by_pos))) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
 	// (the RGBA cache stays 4-bit only: 8-bit decoded there came out garbled, cause not found; the palette textures are right)
 	const GxTex *ct = !tex || !gxr_tcache || depth > 1 ? NULL : !pbil && gxr_tcpal ? tcp_get(depth, tpage, clx, cly)
 	                : depth == 0 ? tc_get(depth, tpage, clx, cly) : NULL;
@@ -1421,7 +1422,7 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 			const int n = quad ? 4 : 3;
 			PV v[4];
 			uint32_t clut = 0, tpage = s_tpage;
-			int k = 0, found = 0; // (found: vertices whose depth is certain, from the RAM address)
+			int k = 0, found = 0, fpos = 0; uint32_t smin = ~0u, smax = 0; // (found: vertices whose depth is certain, from the RAM address)
 			float pz[4];
 			int ixy[8]; // (the command's integer positions, for the size check)
 			uint32_t col = w[0] & 0xffffff;
@@ -1449,6 +1450,10 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 						// the exact position per vertex (a vertex shared by two polygons lands in the same place in both: no gaps)
 						v[i].x = e->x + s_offx;
 						v[i].y = e->y + s_offy;
+						pz[i] = e->z;
+						if (e->seq < smin) smin = e->seq;
+						if (e->seq > smax) smax = e->seq;
+						fpos++;
 						dbg_phash++; // (by screen position: the position only. A 2D quad - CTR's letters - whose corners fall on
 						// pixels of a 3D mesh drawn just before took that mesh's depth: perspective on a flat letter, pieces out of place)
 					}
@@ -1463,6 +1468,13 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 					if (i == 1) tpage = (uv >> 16) & 0x9ff;
 				}
 			}
+			// the vertices found by position only (the game copied them through the CPU or the scratchpad: Lara in Tomb
+			// Raider, whole models elsewhere) have their depth too, when they were all made close together by the GTE, as
+			// a model's are: a flat 2D quad whose corners happen to fall on a mesh's vertices takes them from all over
+			// (CTR's letters got perspective from a by-position depth before)
+			s_depth_by_pos = found < n && found + fpos == n && smax - smin < 1024;
+			if (s_depth_by_pos)
+				found = n;
 			if (found == n) // all the depths certain: perspective (else flat, as the PS1)
 				for (int i = 0; i < n; i++)
 					v[i].w = pz[i] * (1.0f / 4096.0f);
