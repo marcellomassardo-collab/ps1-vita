@@ -12,9 +12,12 @@
 // here); when the PS1 reads VRAM back (GP0 C0), the render target is copied back into it (renderer_flush_queues).
 #include <stdint.h>
 #include <string.h>
+#include <arm_neon.h>
 #include <stdio.h>
 #include <psp2/gxm.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/cpu.h>
 #include "video/gx.h"
 #include "platform/log.h"
 #include "gpu_gxm.h"
@@ -55,8 +58,11 @@ static int s_hw_frame; // the last frame came from the GPU (15-bit); 0 = softwar
 static const char *vs_prim_body =
 	"void main(float3 position, float2 texcoord, float4 color, float4 tp, float4 win,\n"
 	"  float4 out vPosition : POSITION, float2 out vTex : TEXCOORD0, half4 out vCol : TEXCOORD1\n"
+	"#if KIND && KIND < 4\n"
+	"  , half4 out vTp : TEXCOORD2\n"
+	"#endif\n"
 	"#if KIND\n"
-	"  , half4 out vTp : TEXCOORD2, float2 out vVp : TEXCOORD5\n"
+	"  , float2 out vVp : TEXCOORD5\n"
 	"#endif\n"
 	"#if WIN\n"
 	"  , float4 out vWin : TEXCOORD3\n"
@@ -71,8 +77,11 @@ static const char *vs_prim_body =
 	"  float w = position.z;\n" // (PS1 depth: 1 = flat, as the PS1 draws; else the GPU interpolates with perspective)
 	"  vPosition = float4((position.x * (1.0 / 512.0) - 1.0) * w, (position.y * (1.0 / 256.0) - 1.0) * w, 0.5 * w, w);\n"
 	"  vTex = texcoord; vCol = color;\n"
+	"#if KIND && KIND < 4\n"
+	"  vTp = tp;\n"
+	"#endif\n"
 	"#if KIND\n"
-	"  vTp = tp; vVp = position.xy;\n"
+	"  vVp = position.xy;\n"
 	"#endif\n"
 	"#if WIN || CLAMP\n"
 	"  vWin = win;\n"
@@ -155,7 +164,9 @@ static const char *fs_prim_body =
 	"#endif\n"
 	"float4 main(float2 vTex : TEXCOORD0, half4 vCol : TEXCOORD1\n"
 	"#if KIND\n"
+	"#if KIND < 4\n"
 	"  , half4 vTp0 : TEXCOORD2\n"
+	"#endif\n"
 	"#if !BILIN && !SPR\n"
 	"  , float2 vVp : TEXCOORD5\n"
 	"#endif\n"
@@ -198,7 +209,11 @@ static const char *fs_prim_body =
 	"  float3 rgb = vCol.rgb;\n"
 	"  float mbit = 0.0;\n"
 	"#else\n"
+	"#if KIND < 4\n"
 	"  float4 vTp = floor((float4)vTp0 + 0.5);\n" // (half: integers up to 2048 exact; rounded against interpolation noise)
+	"#else\n"
+	"  float4 vTp = float4(0.0, 0.0, 0.0, 0.0);\n" // (a copied page: not read, nothing to interpolate)
+	"#endif\n"
 	"#if !WIN && !CLAMP\n"
 	"  float4 vWin = float4(0.0, 0.0, 0.0, 0.0);\n"
 	"#elif !WIN\n"
@@ -222,8 +237,15 @@ static const char *fs_prim_body =
 	// filtered alpha is the covered share and rgb / alpha the average of the covered texels (as the shader version below);
 	// the semi-transparency flag from the nearest texel (the same memory with point sampling). At the edge of a shape that
 	// texel can be a transparent one: 0.6 = blended like the rest, mask bit clear (as opaque it would cover the background)
+	// OPQ (an opaque polygon, most of a 3D picture): the flag only goes into the mask bit, so the filtered alpha tells it
+	// (254 / 255 where the texels around are all semi) and the second fetch goes away; at the edge of a shape: clear
+	"#if OPQ\n"
+	"#define BILSAMP(ST, T, WW) { float4 c_ = tex2D(vlin, (ST) * (1.0 / 256.0)); \\\n"
+	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), step(0.994, c_.a) * (1.0 - step(0.998, c_.a))); }\n"
+	"#else\n"
 	"#define BILSAMP(ST, T, WW) { float4 c_ = tex2D(vlin, (ST) * (1.0 / 256.0)); float pa_ = tex2D(vram, (ST) * (1.0 / 256.0)).a; \\\n"
 	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), (0.6 + 0.4 * step(0.5, pa_)) * (1.0 - step(0.998, pa_))); }\n"
+	"#endif\n"
 	"#else\n"
 	// bilinear between the 4 texels around (transparent ones left out; less than half covered = transparent)
 	"#define BILSAMP(ST, T, WW) { float2 st_ = (ST) - 0.5; float2 b0 = floor(st_); float2 f = st_ - b0; \\\n"
@@ -273,8 +295,12 @@ static const char *fs_prim_body =
 	"#endif\n"
 	"  float3 rgb = min(t.rgb * vCol.rgb * (255.0 / 128.0), 1.0);\n"
 	"#endif\n"
+	"#if OPQ\n"
+	"  float a = max(mbit, cfg.w);\n"
+	"#else\n"
 	"  float a = cfg.x < 0.0 ? max(mbit, cfg.w) : (semi > 0.5 ? cfg.x : cfg.y);\n"
 	"  if (semi > 0.5) rgb *= cfg.z;\n"
+	"#endif\n"
 	"#if BILIN && CLIP\n"
 	"  if (kill < 0.0 || vPos.x < area.x || vPos.y < area.y || vPos.x >= area.z || vPos.y >= area.w) discard;\n"
 	"#elif BILIN\n"
@@ -321,7 +347,7 @@ static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int
 	if (spr) win = 0;
 	if (!pp->p) {
 		static char src[12288], vsrc[2048];
-		snprintf(src, sizeof(src), "#define KIND %d\n#define FILT %d\n#define CLIP %d\n#define WIN %d\n#define FLAT %d\n#define BILIN %d\n#define CLAMP %d\n#define SPR %d\n%s", kind, filt, clip, win, gxr_test_flat, bil, kind && !win && (!spr || bil), spr, fs_prim_body);
+		snprintf(src, sizeof(src), "#define KIND %d\n#define FILT %d\n#define CLIP %d\n#define WIN %d\n#define FLAT %d\n#define BILIN %d\n#define CLAMP %d\n#define SPR %d\n#define OPQ %d\n%s", kind, filt, clip, win, gxr_test_flat, bil, kind && !win && (!spr || bil), spr, blend == B_NONE && !filt, fs_prim_body);
 		// (a point-sampled sprite needs no clamp: its pixel centres are inside it, and it takes the texel under the centre)
 		snprintf(vsrc, sizeof(vsrc), "#define KIND %d\n#define CLIP %d\n#define WIN %d\n#define CLAMP %d\n%s", kind, clip, win, kind && !win && (!spr || bil), vs_prim_body);
 		GxAttr a[5] = {
@@ -330,7 +356,7 @@ static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int
 			{ "color", SCE_GXM_ATTRIBUTE_FORMAT_U8N, 4, 16 },
 		};
 		int na = 3; // (the attributes a variant doesn't read are dropped by the compiler)
-		if (kind) a[na++] = (GxAttr){ "tp", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 20 };
+		if (kind && kind < 4) a[na++] = (GxAttr){ "tp", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 20 };
 		if (win) a[na++] = (GxAttr){ "win", SCE_GXM_ATTRIBUTE_FORMAT_U16, 4, 28 };
 		else if (kind && (!spr || bil)) a[na++] = (GxAttr){ "win", SCE_GXM_ATTRIBUTE_FORMAT_S16, 4, 28 }; // (the clamp rectangle: signed, flipped sprites go below 0)
 		static const int bl[5] = { GX_BLEND_NONE, GX_BLEND_PSX_HALF, GX_BLEND_PSX_ADD, GX_BLEND_PSX_SUB, GX_BLEND_PSX_MASK };
@@ -379,6 +405,11 @@ static void scene_open(void)
 	s_scenes_frame++;
 }
 
+static inline int diff16(const void *a, const void *b) // (inline: memcmp is a call, and there were several a polygon)
+{
+	const uint32_t *p = (const uint32_t *)a, *q = (const uint32_t *)b;
+	return ((p[0] ^ q[0]) | (p[1] ^ q[1]) | (p[2] ^ q[2]) | (p[3] ^ q[3])) != 0;
+}
 static void batch_flush(void)
 {
 	if (!s_nv)
@@ -388,7 +419,7 @@ static void batch_flush(void)
 	if (v) {
 		memcpy(v, s_v, s_nv * sizeof(GV));
 		scene_open();
-		if (pp != s_last_pp || memcmp(s_last_cfg, s_cur.cfg, sizeof(s_last_cfg)) || memcmp(s_last_area, s_cur.area, sizeof(s_last_area))) {
+		if (pp != s_last_pp || diff16(s_last_cfg, s_cur.cfg) || diff16(s_last_area, s_cur.area)) {
 			gx_use(pp->p);
 			const float ar[4] = { (float)s_cur.area[0], (float)s_cur.area[1], (float)s_cur.area[2], (float)s_cur.area[3] };
 			gx_set4(pp->area, ar);
@@ -412,7 +443,7 @@ static void batch_flush(void)
 static void batch_state(int kind, int filt, int blend, int clip, int win, int bil, const float *cfg, const int *area)
 {
 	if (s_nv && ((kind >= 4 && s_cur.ctex != s_next_ctex) || s_cur.kind != kind || s_cur.filt != filt || s_cur.blend != blend || s_cur.clip != clip || s_cur.win != win || s_cur.bil != bil
-			|| memcmp(s_cur.cfg, cfg, sizeof(s_cur.cfg)) || (clip && memcmp(s_cur.area, area, sizeof(s_cur.area)))))
+			|| diff16(s_cur.cfg, cfg) || (clip && diff16(s_cur.area, area))))
 		batch_flush();
 	s_cur.clip = clip;
 	s_cur.win = win;
@@ -481,6 +512,15 @@ static void dirty_add(int x0, int y0, int x1, int y1)
 // 32x32 blocks drawn by the GPU since gpulib's copy was last brought up to date (uploads and fills are in both copies)
 static uint32_t s_gpu_blk[16]; // row = 16 blocks of 32 lines, bit = 32 blocks of 32 columns
 static uint32_t s_gen[16][32], s_gen_now = 1; // (texture cache: see below)
+// in a marked block, the lines gpulib's copy still has right (not drawn on, or uploaded again since), for its left and right
+// 16 columns. Without this a block stayed marked for good: Tekken 3's menus drew where its fights keep their textures, and
+// no fight texture was ever decoded (the slow shader, 40 fps)
+static uint32_t s_cov[16][32][2];
+static uint32_t s_cov_any[16]; // (the marked blocks with any such line)
+static uint32_t line_mask(int y0, int y1) // lines [y0, y1) of a block, 0..32
+{
+	return (y1 >= 32 ? 0xffffffffu : (1u << y1) - 1) & ~((1u << y0) - 1);
+}
 static void gpu_mark(int x0, int y0, int x1, int y1)
 {
 	if (x0 < 0) x0 = 0;
@@ -493,14 +533,54 @@ static void gpu_mark(int x0, int y0, int x1, int y1)
 	const uint32_t bits = (bx1 - bx0 == 31) ? 0xffffffffu : (((1u << (bx1 - bx0 + 1)) - 1) << bx0);
 	int bumped = 0;
 	for (int by = y0 >> 5; by <= (y1 - 1) >> 5; by++) {
-		const uint32_t nb = bits & ~s_gpu_blk[by]; // (blocks already marked: no decoded texture can use them anyway)
-		if (nb) {
-			if (!bumped) { s_gen_now++; bumped = 1; }
-			for (int bx = bx0; bx <= bx1; bx++)
-				if (nb >> bx & 1)
-					s_gen[by][bx] = s_gen_now;
+		const uint32_t todo = bits & (~s_gpu_blk[by] | s_cov_any[by]); // (the others have nothing left to lose)
+		if (!todo)
+			continue;
+		const uint32_t m = line_mask(y0 > by * 32 ? y0 - by * 32 : 0, y1 < by * 32 + 32 ? y1 - by * 32 : 32);
+		for (int bx = bx0; bx <= bx1; bx++) {
+			if (!(todo >> bx & 1))
+				continue;
+			uint32_t *c = s_cov[by][bx];
+			if (!(s_gpu_blk[by] >> bx & 1))
+				c[0] = c[1] = 0xffffffffu;
+			const uint32_t m0 = x0 < bx * 32 + 16 ? m : 0, m1 = x1 > bx * 32 + 16 ? m : 0;
+			if ((c[0] & m0) | (c[1] & m1)) {
+				if (!bumped) { s_gen_now++; bumped = 1; }
+				s_gen[by][bx] = s_gen_now;
+				c[0] &= ~m0;
+				c[1] &= ~m1;
+			}
+			if (c[0] | c[1]) s_cov_any[by] |= 1u << bx;
+			else s_cov_any[by] &= ~(1u << bx);
 		}
 		s_gpu_blk[by] |= bits;
+	}
+}
+// [x0,x1) x [y0,y1) was written in gpulib's copy too (an upload, a fill): right there again
+static void cpu_right(int x0, int y0, int x1, int y1)
+{
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > 1024) x1 = 1024;
+	if (y1 > 512) y1 = 512;
+	if (x0 >= x1 || y0 >= y1)
+		return;
+	for (int by = y0 >> 5; by <= (y1 - 1) >> 5; by++) {
+		if (!s_gpu_blk[by])
+			continue;
+		const uint32_t m = line_mask(y0 > by * 32 ? y0 - by * 32 : 0, y1 < by * 32 + 32 ? y1 - by * 32 : 32);
+		for (int bx = x0 >> 5; bx <= (x1 - 1) >> 5; bx++) {
+			if (!(s_gpu_blk[by] >> bx & 1))
+				continue;
+			uint32_t *c = s_cov[by][bx];
+			if (x0 <= bx * 32 && x1 >= bx * 32 + 16) c[0] |= m;
+			if (x0 <= bx * 32 + 16 && x1 >= bx * 32 + 32) c[1] |= m;
+			if ((c[0] & c[1]) == 0xffffffffu) {
+				s_gpu_blk[by] &= ~(1u << bx);
+				s_cov_any[by] &= ~(1u << bx);
+			} else if (c[0] | c[1])
+				s_cov_any[by] |= 1u << bx;
+		}
 	}
 }
 
@@ -525,8 +605,10 @@ static void gen_bump(int x0, int y0, int x1, int y1)
 static void gen_bump_wrap(int x, int y, int w, int h) // (a rectangle that may wrap at the right/bottom edges)
 {
 	for (int py = 0; py < 2; py++)
-		for (int px = 0; px < 2; px++)
+		for (int px = 0; px < 2; px++) {
 			gen_bump(px ? 0 : x, py ? 0 : y, px ? x + w - 1024 : x + w, py ? y + h - 512 : y + h);
+			cpu_right(px ? 0 : x, py ? 0 : y, px ? x + w - 1024 : x + w, py ? y + h - 512 : y + h);
+		}
 }
 
 int gxr_tcache = 1; // (flag file notc: off)
@@ -544,8 +626,14 @@ static int tc_region_ok(int x0, int y0, int w, int h, uint32_t stamp)
 	for (int by = y0 >> 5; by <= (y0 + h - 1) >> 5; by++)
 		for (int x = x0; x < x0 + w; x = (x | 31) + 1) {
 			const int bx = (x & 1023) >> 5;
-			if ((s_gpu_blk[by] >> bx & 1) || s_gen[by][bx] > stamp)
+			if (s_gen[by][bx] > stamp)
 				return 0;
+			if (s_gpu_blk[by] >> bx & 1) {
+				const uint32_t m = line_mask(y0 > by * 32 ? y0 - by * 32 : 0, y0 + h < by * 32 + 32 ? y0 + h - by * 32 : 32);
+				const int c0 = x & 31, c1 = x0 + w - x + c0; // (the columns of this block asked for)
+				if ((c0 < 16 && (s_cov[by][bx][0] & m) != m) || (c1 > 16 && (s_cov[by][bx][1] & m) != m))
+					return 0;
+			}
 		}
 	return 1;
 }
@@ -668,16 +756,20 @@ static const GxTex *tc_get(int depth, uint32_t tpage, int clx, int cly)
 // fighters) is copied once; 8-bit pages fit as well. The shader is the same: the palette carries the alpha codes
 int gxr_tcpal = 1; // (flag file tcrgba: the RGBA decode above instead)
 #define IX_N 48
-#define PL_N 128
+#define PL_N 512 // (128 ran out in Tekken 3's fights)
 #define CB_N 128
-typedef struct { uint32_t key, stamp, checked, used; uint8_t *data; } IxEnt;
+typedef struct { uint32_t key, stamp, checked, partial, used; uint8_t *data; } IxEnt; // (partial: the generation at which the whole page was found not right)
 typedef struct { uint32_t key, stamp, checked, used; uint32_t *pal; } PlEnt;
 typedef struct { int ix, pl; uint32_t ixs, pls; GxTex t[2]; } CbEnt;
 static IxEnt s_ix[IX_N];
 static PlEnt s_pl[PL_N];
+static uint8_t s_ix_at[64];    // the slot each page (depth, tpage) was last put in
+static uint16_t s_pl_at[1024]; // the slot a palette hashed here was last found in
 static CbEnt s_cb[CB_N];
 static int s_tcp_state;
-static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
+// uv: the texels the primitive uses (u, v min and max). A page with a wrong part (Tekken 3: its screen reaches into one) is
+// good for the primitives that stay out of it
+static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly, const int *uv)
 {
 	if (s_tcp_state <= 0) {
 		if (s_tcp_state < 0 || !gpu.vram)
@@ -693,13 +785,20 @@ static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
 		for (int i = 0; i < CB_N; i++) s_cb[i].ix = -1;
 		s_tcp_state = 1;
 	}
-	const int px = (tpage & 15) * 64, py = ((tpage >> 4) & 1) * 256, pw = depth ? 128 : 64, cw = depth ? 256 : 16;
 	const unsigned now = gx_frame_next(), done = gx_frame_done();
+	// the same page and palette as the last primitive, nothing changed since: the same texture
+	static struct { uint32_t tp, cl, gen; unsigned now; const GxTex *t; } last;
+	const uint32_t ltp = (uint32_t)depth << 5 | (tpage & 31), lcl = (uint32_t)cly << 16 | (uint32_t)clx;
+	if (last.t && last.tp == ltp && last.cl == lcl && last.gen == s_gen_now && last.now == now) {
+		dbg_tc_hit++;
+		return last.t;
+	}
+	const int px = (tpage & 15) * 64, py = ((tpage >> 4) & 1) * 256, pw = depth ? 128 : 64, cw = depth ? 256 : 16;
 	// the page's indices
 	const uint32_t ik = (uint32_t)depth << 5 | (tpage & 31);
 	IxEnt *xe = NULL;
-	for (int i = 0; i < IX_N; i++)
-		if (s_ix[i].key == ik) { xe = &s_ix[i]; break; }
+	if (s_ix[s_ix_at[ik & 63]].key == ik)
+		xe = &s_ix[s_ix_at[ik & 63]];
 	static uint8_t churn[32];
 	static unsigned churn_t;
 	if (now - churn_t >= 30) {
@@ -707,17 +806,23 @@ static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
 		for (int i = 0; i < 32; i++)
 			churn[i] >>= 1;
 	}
+	const int us = depth ? 1 : 2, sx = px + (uv[0] >> us), sw = (uv[1] >> us) - (uv[0] >> us) + 1, sy = py + uv[2], sh = uv[3] - uv[2] + 1;
 	if (xe && xe->checked != s_gen_now) {
-		if (tc_region_ok(px, py, pw, 256, xe->stamp))
+		if (xe->partial != s_gen_now && tc_region_ok(px, py, pw, 256, xe->stamp))
 			xe->checked = s_gen_now;
-		else {
+		else if (xe->partial = s_gen_now, tc_region_ok(sx, sy, sw, sh, xe->stamp))
+			;
+		else if (!tc_region_ok(sx, sy, sw, sh, s_gen_now)) {
+			dbg_tc_no++; // (those texels are drawn by the GPU; the rest of the page stays good)
+			return NULL;
+		} else {
 			xe->key = ~0u; // (rewritten: a new slot, the GPU may still read this one)
 			xe = NULL;
 			if (churn[tpage & 31] < 255) churn[tpage & 31]++;
 		}
 	}
 	if (!xe) {
-		if (churn[tpage & 31] >= 6 || !tc_region_ok(px, py, pw, 256, s_gen_now)) {
+		if (churn[tpage & 31] >= 6 || !tc_region_ok(sx, sy, sw, sh, s_gen_now)) {
 			dbg_tc_no++;
 			return NULL;
 		}
@@ -741,15 +846,21 @@ static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
 			memcpy(xe->data + y * 256, row, 256);
 		}
 		xe->key = ik;
-		xe->stamp = xe->checked = s_gen_now;
+		s_ix_at[ik & 63] = (uint8_t)(xe - s_ix);
+		xe->stamp = s_gen_now;
+		xe->checked = xe->partial = 0;
 		dbg_tc_dec++;
 	}
 	xe->used = now;
 	// the palette
 	const uint32_t pk = (uint32_t)depth << 20 | (uint32_t)(clx >> 4) << 9 | (uint32_t)cly;
 	PlEnt *pe = NULL;
-	for (int i = 0; i < PL_N; i++)
-		if (s_pl[i].key == pk) { pe = &s_pl[i]; break; }
+	uint16_t *at = &s_pl_at[(pk ^ pk >> 7 ^ pk >> 13) & 1023];
+	if (s_pl[*at].key == pk)
+		pe = &s_pl[*at];
+	else
+		for (int i = 0; i < PL_N; i++)
+			if (s_pl[i].key == pk) { pe = &s_pl[i]; *at = (uint16_t)i; break; }
 	if (pe && pe->checked != s_gen_now) {
 		if (tc_region_ok(clx, cly, cw, 1, pe->stamp))
 			pe->checked = s_gen_now;
@@ -778,6 +889,7 @@ static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
 			pe->pal[i] = !c ? 0 : (uint32_t)(((r << 3) | (r >> 2)) | ((g << 3) | (g >> 2)) << 8 | ((b << 3) | (b >> 2)) << 16 | (c & 0x8000 ? 254u : 255u) << 24);
 		}
 		pe->key = pk;
+		*at = (uint16_t)(pe - s_pl);
 		pe->stamp = pe->checked = s_gen_now;
 	}
 	pe->used = now;
@@ -803,6 +915,8 @@ static const GxTex *tcp_get(int depth, uint32_t tpage, int clx, int cly)
 		c->ix = xi; c->pl = pi; c->ixs = xe->stamp; c->pls = pe->stamp;
 	}
 	dbg_tc_hit++;
+	last.t = xe->checked == s_gen_now ? &c->t[0] : NULL; // (a page with a wrong part is looked at primitive by primitive)
+	last.tp = ltp; last.cl = lcl; last.gen = s_gen_now; last.now = now;
 	return &c->t[0];
 }
 
@@ -861,10 +975,13 @@ int gxr_aniso; // 3D polygons: anisotropic (2 bilinear taps) instead of bilinear
 
 static inline int sext11(uint32_t v) { return (int)((int32_t)(v << 21) >> 21); }
 
+// the state the drawing side works with (a second thread: see the queue below), apart from the one the commands set
+static int b_area[4], b_mask, b_sprite, b_dpos;
+static uint32_t b_win;
 // texture footprint of a primitive (texels used, VRAM coordinates) -> hazard check
 static void tex_hazard(int depth, int tpx, int tpy, int clutx, int cluty, int umin, int umax, int vmin, int vmax)
 {
-	if (s_win & 0x3ff) { // texture window: the whole 256x256 page
+	if (b_win & 0x3ff) { // texture window: the whole 256x256 page
 		umin = vmin = 0;
 		umax = vmax = 255;
 	}
@@ -898,36 +1015,35 @@ static int tri_big(const int *ixy, int a, int b, int c)
 	}
 	return 0;
 }
-static int s_in_sprite;
-static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clut, int semi, int raw, const int *ixy)
+static void poly_out(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clut, int semi, int raw)
 {
-	int own[8];
-	if (!ixy) {
-		for (int i = 0; i < n; i++) { own[i * 2] = (int)pv[i].x; own[i * 2 + 1] = (int)pv[i].y; }
-		ixy = own;
-	}
-	const int big0 = tri_big(ixy, 0, 1, 2), big1 = n == 4 && tri_big(ixy, 1, 2, 3);
-	if (big0 && (n == 3 || big1))
-		return;
-	if (big0 || big1) { // a quad with one triangle too big: the other one alone
-		draw_poly(pv + big0, 3, tex, tpage, clut, semi, raw, ixy + big0 * 2);
-		return;
-	}
 	const int depth = (tpage >> 7) & 3;
 	const int mode = (tpage >> 5) & 3;
 	const uint16_t tpx = (uint16_t)((tpage & 15) * 64), tpy = (uint16_t)(((tpage >> 4) & 1) * 256);
 	const uint16_t clx = (uint16_t)((clut & 63) * 16), cly = (uint16_t)((clut >> 6) & 511);
 	// (4-bit only: 8-bit decoded textures left black dots in Crash 2's warp room portal, cause not found)
 	// filtered primitives: the RGBA cache (the GPU's own bilinear); the others: native palettes (no decoding at all)
-	int pbil = !(tex && gxr_bilinear && (gxr_bil_all || (pv[0].w != 1.0f && !s_depth_by_pos))) || (s_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
+	int pbil = !(tex && gxr_bilinear && (gxr_bil_all || (pv[0].w != 1.0f && !b_dpos))) || (b_win & 0x3ff) ? 0 : gxr_aniso && pv[0].w != 1.0f ? 2 : 1;
 	// (the RGBA cache stays 4-bit only: 8-bit decoded there came out garbled, cause not found; the palette textures are right)
-	const GxTex *ct = !tex || !gxr_tcache || depth > 1 ? NULL : !pbil && gxr_tcpal ? tcp_get(depth, tpage, clx, cly)
+	int uv[4] = { 255, 0, 255, 0 };
+	if (tex && depth <= 1) {
+		for (int i = 0; i < n; i++) {
+			const int u = pv[i].u < 0 ? 0 : pv[i].u > 255 ? 255 : pv[i].u, v = pv[i].v < 0 ? 0 : pv[i].v > 255 ? 255 : pv[i].v;
+			if (pv[i].u < 0 || pv[i].u > 256 || pv[i].v < 0 || pv[i].v > 256) { uv[0] = uv[2] = 0; uv[1] = uv[3] = 255; break; } // (it wraps)
+			if (u < uv[0]) uv[0] = u;
+			if (u > uv[1]) uv[1] = u;
+			if (v < uv[2]) uv[2] = v;
+			if (v > uv[3]) uv[3] = v;
+		}
+		if (b_win & 0x3ff) { uv[0] = uv[2] = 0; uv[1] = uv[3] = 255; } // (a texture window: anywhere)
+	}
+	const GxTex *ct = !tex || !gxr_tcache || depth > 1 ? NULL : !pbil && gxr_tcpal ? tcp_get(depth, tpage, clx, cly, uv)
 	                : depth == 0 ? tc_get(depth, tpage, clx, cly) : NULL;
 	// 4-bit and 8-bit pages filtered in the shader straight from VRAM cost 8 reads a pixel (FF9's text boxes: 20 fps): 8-bit
 	// ones are filtered from the palette texture (kind 5, 4 reads instead of 8), and what has no copy (a page rewritten every frame) is drawn point-sampled
 	int k5 = 0;
 	if (pbil && depth <= 1 && !ct) {
-		if (gxr_tcache && gxr_tcpal) ct = tcp_get(depth, tpage, clx, cly);
+		if (gxr_tcache && gxr_tcpal) ct = tcp_get(depth, tpage, clx, cly, uv);
 		k5 = ct && depth == 1;
 		pbil = k5;
 	}
@@ -935,8 +1051,8 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	const int kind = ct ? 4 + k5 : tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	uint16_t win[4] = { 0, 0, 0, 0 };
 	int winmode = 0;
-	if (tex && (s_win & 0x3ff)) {
-		const int mx = s_win & 31, my = (s_win >> 5) & 31, ox = (s_win >> 10) & 31, oy = (s_win >> 15) & 31;
+	if (tex && (b_win & 0x3ff)) {
+		const int mx = b_win & 31, my = (b_win >> 5) & 31, ox = (b_win >> 10) & 31, oy = (b_win >> 15) & 31;
 		// the cleared bits a power-of-two tile size leaves (all the bits from the size up): the fast shader
 		const int szx = 256 - mx * 8, szy = 256 - my * 8;
 		if (!(szx & (szx - 1)) && !(szy & (szy - 1))) {
@@ -961,7 +1077,7 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		}
 		win[0] = (uint16_t)(int16_t)umin; win[1] = (uint16_t)(int16_t)vmin;
 		// (a sprite's u + w is already past its last texel; a polygon's vertices name texels, the last one included)
-		win[2] = (uint16_t)(int16_t)(umax + !s_in_sprite); win[3] = (uint16_t)(int16_t)(vmax + !s_in_sprite);
+		win[2] = (uint16_t)(int16_t)(umax + !b_sprite); win[3] = (uint16_t)(int16_t)(vmax + !b_sprite);
 	}
 	if (tex && !ct) { // (a decoded texture is a copy: drawing over its VRAM in this scene doesn't matter)
 		int umin = 255, umax = 0, vmin = 255, vmax = 0;
@@ -987,22 +1103,23 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	// alpha channel alone, so a second pass writes it. Without it the bit of whatever was there before stayed, and a
 	// game drawing its last frame back over the new one (Ghost in the Shell) turned it into noise
 	if (semi) { passes[np][0] = mode == 2 && tex ? 2 : 0; passes[np][1] = B_MASK; passes[np][2] = 0; np++; }
-	float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
-	for (int i = 0; i < n; i++) {
-		if (pv[i].x < minx) minx = pv[i].x;
-		if (pv[i].y < miny) miny = pv[i].y;
-		if (pv[i].x > maxx) maxx = pv[i].x;
-		if (pv[i].y > maxy) maxy = pv[i].y;
+	// (NEON, and whole numbers after: a float compare stalls the Cortex-A9 ~20 cycles, and there were 24 a polygon)
+	float32x2_t lo = vld1_f32(&pv[0].x), hi = lo;
+	for (int i = 1; i < n; i++) {
+		const float32x2_t q = vld1_f32(&pv[i].x);
+		lo = vmin_f32(lo, q);
+		hi = vmax_f32(hi, q);
 	}
+	int32_t bb[4]; // minx miny maxx maxy, in 1/256 of a pixel
+	vst1q_s32(bb, vcvtq_n_s32_f32(vcombine_f32(lo, hi), 8));
 	dbg_prims++;
-	s_fprims++;
-	if (maxx < s_area[0] || maxy < s_area[1] || minx >= s_area[2] || miny >= s_area[3]) {
+	if (bb[2] < b_area[0] * 256 || bb[3] < b_area[1] * 256 || bb[0] >= b_area[2] * 256 || bb[1] >= b_area[3] * 256) {
 		dbg_cut++;
 		return;
 	}
 	// the draw-area test per pixel only for primitives that cross its edge (at 2x the pixel centres are
 	// x + 0.25 and x + 0.75, and PGXP edges are not whole: a polygon ending at 228.3 filled half of line 228)
-	const int clip = minx < s_area[0] || miny < s_area[1] || maxx > s_area[2] || maxy > s_area[3];
+	const int clip = bb[0] < b_area[0] * 256 || bb[1] < b_area[1] * 256 || bb[2] > b_area[2] * 256 || bb[3] > b_area[3] * 256;
 	for (int p = 0; p < np; p++) {
 		float cfg[4];
 		switch (passes[p][2]) {
@@ -1012,8 +1129,8 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 		case 3: cfg[0] = 1; cfg[1] = 0; cfg[2] = 1; break;     // B + F
 		default: cfg[0] = 1; cfg[1] = 0; cfg[2] = 0.25f; break; // B + F/4
 		}
-		cfg[3] = (float)s_mask_set;
-		batch_state(kind, passes[p][0], passes[p][1], clip, winmode ? winmode : s_in_sprite && tex ? 3 : 0, pbil, cfg, s_area); // (no filtering with a texture window: tiles repeat, and that shader is too big for the compiler)
+		cfg[3] = (float)b_mask;
+		batch_state(kind, passes[p][0], passes[p][1], clip, winmode ? winmode : b_sprite && tex ? 3 : 0, pbil, cfg, b_area); // (no filtering with a texture window: tiles repeat, and that shader is too big for the compiler)
 		static const int tri[2][3] = { { 0, 1, 2 }, { 1, 2, 3 } };
 		for (int t = 0; t < n - 2; t++)
 			for (int k = 0; k < 3; k++) {
@@ -1033,11 +1150,142 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 			}
 	}
 	{
-		const int dx0 = (int)minx < s_area[0] ? s_area[0] : (int)minx, dy0 = (int)miny < s_area[1] ? s_area[1] : (int)miny;
-		const int dx1 = (int)maxx + 1 > s_area[2] ? s_area[2] : (int)maxx + 1, dy1 = (int)maxy + 1 > s_area[3] ? s_area[3] : (int)maxy + 1;
+		const int ix0 = bb[0] >> 8, iy0 = bb[1] >> 8, ix1 = (bb[2] >> 8) + 1, iy1 = (bb[3] >> 8) + 1;
+		const int dx0 = ix0 < b_area[0] ? b_area[0] : ix0, dy0 = iy0 < b_area[1] ? b_area[1] : iy0;
+		const int dx1 = ix1 > b_area[2] ? b_area[2] : ix1, dy1 = iy1 > b_area[3] ? b_area[3] : iy1;
 		dirty_add(dx0, dy0, dx1, dy1);
 		gpu_mark(dx0, dy0, dx1, dy1);
 	}
+}
+
+// ------------------------------------------------------------------ the drawing thread
+// The emulation thread only reads the commands and finds the vertices; textures, batches and the GXM calls (most of the
+// work: Tekken 3's fights, 6 ms a frame) go through this queue to a thread on another core, in order, each polygon with the
+// state it was given. Whatever else touches the VRAMs, the caches or GXM calls gq_sync() first: the queue empty, one thread
+typedef struct {
+	PV v[4];
+	int16_t area[4];
+	uint32_t win;
+	uint16_t tpage, clut;
+	uint8_t n, tex, semi, raw, mask, sprite, dpos, fill;
+} Job;
+#define GQ_N 2048
+static Job s_gq[GQ_N];
+static uint32_t s_gq_head, s_gq_tail; // (head: next to draw, tail: next free)
+static int s_gq_sleep;
+static SceUID s_gq_sema = -1;
+static int s_gq_on;
+int gxr_thread = 1; // (flag file nogpt: off)
+static void draw_fill(int x, int y, int w, int h, uint32_t col);
+static void job_run(const Job *j)
+{
+	if (j->fill) {
+		draw_fill(j->v[0].u, j->v[0].v, j->v[1].u, j->v[1].v, j->v[0].col);
+		return;
+	}
+	for (int i = 0; i < 4; i++) b_area[i] = j->area[i];
+	b_win = j->win;
+	b_mask = j->mask;
+	b_sprite = j->sprite;
+	b_dpos = j->dpos;
+	poly_out(j->v, j->n, j->tex, j->tpage, j->clut, j->semi, j->raw);
+}
+static int gq_thread(SceSize a, void *b)
+{
+	(void)a; (void)b;
+	uint32_t h = 0;
+	for (;;) {
+		int spin = 0;
+		while (__atomic_load_n(&s_gq_tail, __ATOMIC_ACQUIRE) == h) {
+			if (++spin < 2000)
+				continue;
+			__atomic_store_n(&s_gq_sleep, 1, __ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&s_gq_tail, __ATOMIC_SEQ_CST) == h)
+				sceKernelWaitSema(s_gq_sema, 1, NULL);
+			__atomic_store_n(&s_gq_sleep, 0, __ATOMIC_SEQ_CST);
+			spin = 0;
+		}
+		job_run(&s_gq[h & (GQ_N - 1)]);
+		h++;
+		__atomic_store_n(&s_gq_head, h, __ATOMIC_RELEASE);
+	}
+	return 0;
+}
+static void gq_wake(void)
+{
+	if (__atomic_load_n(&s_gq_sleep, __ATOMIC_SEQ_CST))
+		sceKernelSignalSema(s_gq_sema, 1); // (one already pending: an error, no harm)
+}
+static void gq_wait(uint32_t left) // until at most that many are left
+{
+	int spin = 0;
+	while (s_gq_tail - __atomic_load_n(&s_gq_head, __ATOMIC_ACQUIRE) > left) {
+		if (!(spin & 255))
+			gq_wake();
+		if (++spin > 4000)
+			sceKernelDelayThread(50);
+	}
+}
+static void gq_sync(void)
+{
+	if (s_gq_on)
+		gq_wait(0);
+}
+static void gq_start(void)
+{
+	static int tried;
+	if (tried || !gxr_thread)
+		return;
+	tried = 1;
+	s_gq_sema = sceKernelCreateSema("ps1v_gpu", 0, 0, 1, NULL);
+	const SceUID t = s_gq_sema < 0 ? -1 : sceKernelCreateThread("ps1v_gpu", gq_thread, 0x10000100 - 10, 0x40000, 0, SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2, NULL);
+	s_gq_on = t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0;
+	RSTV_LOG("gxr: drawing thread %s (%08x)", s_gq_on ? "on" : "FAILED", (unsigned)t);
+}
+static Job *job_new(void)
+{
+	static Job own; // (no thread: drawn at once)
+	if (!s_gq_on)
+		return &own;
+	if (s_gq_tail - __atomic_load_n(&s_gq_head, __ATOMIC_ACQUIRE) >= GQ_N)
+		gq_wait(GQ_N - 64);
+	return &s_gq[s_gq_tail & (GQ_N - 1)];
+}
+static void job_put(const Job *j)
+{
+	if (!s_gq_on) {
+		job_run(j);
+		return;
+	}
+	__atomic_store_n(&s_gq_tail, s_gq_tail + 1, __ATOMIC_SEQ_CST);
+	if (!(s_gq_tail & 15))
+		gq_wake();
+}
+static int s_in_sprite;
+static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clut, int semi, int raw, const int *ixy)
+{
+	int own[8];
+	if (!ixy) {
+		for (int i = 0; i < n; i++) { own[i * 2] = (int)pv[i].x; own[i * 2 + 1] = (int)pv[i].y; }
+		ixy = own;
+	}
+	const int big0 = tri_big(ixy, 0, 1, 2), big1 = n == 4 && tri_big(ixy, 1, 2, 3);
+	if (big0 && (n == 3 || big1))
+		return;
+	if (big0 || big1) { // a quad with one triangle too big: the other one alone
+		draw_poly(pv + big0, 3, tex, tpage, clut, semi, raw, ixy + big0 * 2);
+		return;
+	}
+	s_fprims++;
+	Job *j = job_new();
+	for (int i = 0; i < n; i++) j->v[i] = pv[i];
+	for (int i = 0; i < 4; i++) j->area[i] = (int16_t)s_area[i];
+	j->win = s_win;
+	j->tpage = (uint16_t)tpage; j->clut = (uint16_t)clut;
+	j->n = (uint8_t)n; j->tex = tex != 0; j->semi = semi != 0; j->raw = raw != 0;
+	j->mask = (uint8_t)s_mask_set; j->sprite = (uint8_t)s_in_sprite; j->dpos = (uint8_t)s_depth_by_pos;
+	j->fill = 0;
+	job_put(j);
 }
 
 static void draw_line(int x0, int y0, uint32_t c0, int x1, int y1, uint32_t c1, int semi)
@@ -1118,6 +1366,7 @@ static void draw_fill(int x, int y, int w, int h, uint32_t col)
 					for (int xx = x0; xx < x1; xx++)
 						d[xx] = c15;
 				}
+				cpu_right(x0, y0, x1, y1);
 			}
 		}
 }
@@ -1202,6 +1451,7 @@ int renderer_init(void)
 
 void renderer_finish(void)
 {
+	gq_sync();
 }
 
 void renderer_set_config(const struct rearmed_cbs *config)
@@ -1264,6 +1514,7 @@ static int vid_skip(int x, int y, int w, int h)
 
 void renderer_update_caches(int x, int y, int w, int h, int state_changed)
 {
+	gq_sync();
 	(void)state_changed;
 	if (!init_gpu_side() || !gpu.vram)
 		return;
@@ -1294,6 +1545,7 @@ void renderer_update_caches(int x, int y, int w, int h, int state_changed)
 // GP0 80: VRAM -> VRAM, in the scaled VRAM
 void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h, int msb)
 {
+	gq_sync();
 	if (!init_gpu_side())
 		return;
 	if (w > 1024 - dx) w = 1024 - dx; // (no wrap at the destination; rare)
@@ -1331,6 +1583,7 @@ void renderer_vram_copy(int sx, int sy, int dx, int dy, int w, int h, int msb)
 // the scaled VRAM -> gpulib's VRAM copy, for [x,x+w) x [y,y+h) (wraps)
 static void readback(int x0, int y0, int w, int h)
 {
+	gq_sync();
 	if (!s_vram || !gpu.vram || w <= 0 || h <= 0)
 		return;
 	if (w > 1024) w = 1024;
@@ -1403,12 +1656,17 @@ static void readback(int x0, int y0, int w, int h)
 			}
 		}
 		s_gpu_blk[by] &= ~need[by];
+		s_cov_any[by] &= ~need[by];
+		s_gen_now++; // (their texels changed in gpulib's copy)
+		for (int bx = 0; bx < 32; bx++)
+			if (need[by] >> bx & 1) s_gen[by][bx] = s_gen_now;
 	}
 }
 
 // before gpulib touches its VRAM copy: for a read (GP0 C0) the rectangle is copied back from the scaled VRAM
 void renderer_flush_queues(void)
 {
+	gq_sync();
 	if (gpu.dma.h > 0 && gpu.dma.is_read)
 		readback(gpu.dma.x, gpu.dma.y, gpu.dma.w, gpu.dma.h);
 }
@@ -1424,6 +1682,7 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 		*last_cmd = -1;
 		return count;
 	}
+	gq_start();
 	dbg_lists++;
 	int cycles_sum = 0, cycles = *cycles_last;
 	int pos = 0, cmd = 0;
@@ -1441,7 +1700,13 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 			break;
 		switch (cmd) {
 		case 0x02:
-			draw_fill(w[1] & 0xffff, w[1] >> 16, w[2] & 0xffff, w[2] >> 16, w[0] & 0xffffff);
+			{
+				Job *j = job_new();
+				j->fill = 1;
+				j->v[0].u = w[1] & 0xffff; j->v[0].v = w[1] >> 16; j->v[1].u = w[2] & 0xffff; j->v[1].v = w[2] >> 16;
+				j->v[0].col = w[0] & 0xffffff;
+				job_put(j);
+			}
 			gput_sum(cycles_sum, cycles, gput_fill(w[2] & 0x3ff, (w[2] >> 16) & 0x1ff));
 			break;
 		case 0x20 ... 0x3f: {
@@ -1451,6 +1716,22 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 			uint32_t clut = 0, tpage = s_tpage;
 			int k = 0, found = 0, fpos = 0; uint32_t smin = ~0u, smax = 0; // (found: vertices whose depth is certain, from the RAM address)
 			float pz[4];
+			// the by-address table is big (a cache miss a vertex): looked at only in games where it finds a fair part of the
+			// vertices (some copy nearly all of theirs by the CPU: Tekken 3, 2%), and in one frame of 16 to measure that
+			static uint32_t mem_f, mem_look, mem_hit, mem_on = 1;
+			if (ps1v_pgxp_frame != mem_f) {
+				if (mem_look >= 64)
+					mem_on = mem_hit * 10 >= mem_look;
+				mem_f = ps1v_pgxp_frame;
+				mem_look = mem_hit = 0;
+			}
+			const int by_mem = mem_on || !(ps1v_pgxp_frame & 15);
+			if (by_mem) mem_look += n;
+			if (gxr_pgxp) { // (the by-position entries on their way from memory)
+				const int st = 1 + gour + tex;
+				for (int i = 0, q = 1; i < n; i++, q += st)
+					__builtin_prefetch(&ps1v_pgxp[(w[q] * 2654435761u) >> 18]);
+			}
 			int ixy[8]; // (the command's integer positions, for the size check)
 			uint32_t col = w[0] & 0xffffff;
 			for (int i = 0; i < n; i++) {
@@ -1465,13 +1746,17 @@ int renderer_do_cmd_list(uint32_t *list, int count, uint32_t *ex_regs, int *cycl
 				if (gxr_pgxp) {
 					// first by RAM address (the list is read in place), then by screen position
 					const uint32_t ra = (uint32_t)((const uint8_t *)&w[k - 1] - ps1v_ram);
-					const PS1VMem *m = ra < 0x200000 ? &ps1v_pmem[(ra >> 2) & (PGXP_MEM - 1)] : NULL;
-					const PS1VPgxp *e = &ps1v_pgxp[(xy * 2654435761u) >> 18];
+					const PS1VMem *m = by_mem && ra < 0x200000 ? &ps1v_pmem[(ra >> 2) & (PGXP_MEM - 1)] : NULL;
+					const uint32_t eh = (xy * 2654435761u) >> 18;
+					const PS1VPgxp *e = &ps1v_pgxp[eh];
+					for (int q = 1; q < 4 && e->key != xy; q++) // (four places: see pgxp_put in the core)
+						e = &ps1v_pgxp[(eh + q) & 16383];
 					if (m && m->addr == ra && m->word == xy && ps1v_pgxp_frame - m->frame <= 3) {
 						v[i].x = m->x + s_offx;
 						v[i].y = m->y + s_offy;
 						pz[i] = m->z;
 						found++;
+						mem_hit++;
 						dbg_pmem++;
 					} else if (e->key == xy && ps1v_pgxp_frame - e->frame <= 3) { // (3 frames: FF9 builds its lists 2-3 frames before they are drawn: nothing matched, characters wobbled)
 						// the exact position per vertex (a vertex shared by two polygons lands in the same place in both: no gaps)
@@ -1588,6 +1873,7 @@ unsigned gxr_game_frames; // (display address changes: the pictures the game its
 static int s_upl_run;
 int gxr_native_frame(uint32_t *dst, int stride, int maxw, int maxh, int *pw, int *ph)
 {
+	gq_sync();
 	if (s_upl_run < 2 || !s_hw_frame || !s_disp.valid || !gpu.vram || (gpu.status & PSX_GPU_STATUS_RGB24))
 		return 0;
 	const int w = s_disp.w < maxw ? s_disp.w : maxw, h = s_disp.h < maxh ? s_disp.h : maxh;
@@ -1627,12 +1913,13 @@ int gxr_hw_frame(void) { return s_hw_frame; }
 // end of the emulated frame: the VRAM scene goes to the GPU (before the display scene samples it)
 void gxr_end_frame(int *splits, int *scenes)
 {
+	gq_sync();
 	if (s_vid_pending && !(gpu.status & PSX_GPU_STATUS_RGB24)) { // (the video is over: its last frames into the scaled VRAM)
 		s_vid_pending = 0;
 		const int *r = s_vid_skip;
 		for (int by = (r[1] + 31) >> 5; by < r[3] >> 5; by++) // (blocks wholly inside: gpulib's copy is the newer one)
 			for (int bx = (r[0] + 31) >> 5; bx < r[2] >> 5; bx++)
-				s_gpu_blk[by] &= ~(1u << bx);
+				s_gpu_blk[by] &= ~(1u << bx), s_cov_any[by] &= ~(1u << bx);
 		renderer_update_caches(r[0], r[1], r[2] - r[0], r[3] - r[1], 0);
 	}
 	scene_close();
@@ -1674,24 +1961,29 @@ int gxr_display(const GxTex **tex, float *sx, float *sy, float *w, float *h, flo
 // after loading, gpulib's copy is the truth and the old GPU-drawn blocks must not be read back over it
 void gxr_sync_all(void)
 {
+	gq_sync();
 	if (s_vram)
 		readback(0, 0, 1024, 512);
 }
 
 void gxr_state_loaded(void)
 {
+	gq_sync();
 	memset(s_gpu_blk, 0, sizeof(s_gpu_blk));
+	memset(s_cov_any, 0, sizeof(s_cov_any));
 	gen_bump(0, 0, 1024, 512);
 }
 
 // after a savestate is loaded: the scaled VRAM rebuilt from gpulib's copy, in a scene of its own (as at a change of level)
 void gxr_state_reload(void)
 {
+	gq_sync();
 	if (!s_vram || !gpu.vram)
 		return;
 	scene_close();
 	s_nd = 0;
 	memset(s_gpu_blk, 0, sizeof(s_gpu_blk));
+	memset(s_cov_any, 0, sizeof(s_cov_any));
 	renderer_update_caches(0, 0, 1024, 512, 0);
 	scene_close();
 	s_nd = 0;
@@ -1701,6 +1993,7 @@ static void rebuild_on(GxTex *n, int l);
 // change of resolution level (between frames)
 int gxr_set_level(int l)
 {
+	gq_sync();
 	if (l < gxr_level_max) l = gxr_level_max;
 	if (l > GXR_LEVELS - 1) l = GXR_LEVELS - 1;
 	if (!s_vram || l == gxr_level)
@@ -1719,6 +2012,7 @@ int gxr_want_tall(void) { return s_disp.valid && s_disp.vres > 256; }
 int gxr_is_tall(void) { return s_tall; }
 void gxr_set_tall(int tall)
 {
+	gq_sync();
 	if (!s_vram || tall == s_tall)
 		return;
 	const int old = s_tall;
