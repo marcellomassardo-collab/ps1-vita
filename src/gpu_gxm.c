@@ -192,7 +192,10 @@ static const char *fs_prim_body =
 	// the GPU also dropped good pixels, 3 of each 2x2 in whole 32x32 screen tiles: black dots over Crash 2's logos and
 	// islands, Tomb Raider's text, wherever a texture was filtered. (Without the filter it doesn't happen, and discarding at
 	// once is faster: Rayman 2's title 36 fps against 35)
-	"#if BILIN\n"
+	// So also without the filter when only the opaque or only the semi texels are drawn (FILT), which discards twice: FF9's
+	// first room under a grid of black dots. (Not everywhere: Tekken 3's fights lose 1.5 fps)
+	"#define ONCE (BILIN || FILT)\n"
+	"#if ONCE\n"
 	"  float kill = 1.0;\n"
 	"#define DROP(k) kill = min(kill, k);\n"
 	"#else\n"
@@ -200,7 +203,7 @@ static const char *fs_prim_body =
 	"#endif\n"
 	"#if CLIP\n"
 	"  float2 vPos = vPos3.xy / vPos3.z;\n"
-	"#if !BILIN\n"
+	"#if !ONCE\n"
 	"  if (vPos.x < area.x || vPos.y < area.y || vPos.x >= area.z || vPos.y >= area.w) discard;\n"
 	"#endif\n"
 	"#endif\n"
@@ -301,9 +304,9 @@ static const char *fs_prim_body =
 	"  float a = cfg.x < 0.0 ? max(mbit, cfg.w) : (semi > 0.5 ? cfg.x : cfg.y);\n"
 	"  if (semi > 0.5) rgb *= cfg.z;\n"
 	"#endif\n"
-	"#if BILIN && CLIP\n"
+	"#if ONCE && CLIP\n"
 	"  if (kill < 0.0 || vPos.x < area.x || vPos.y < area.y || vPos.x >= area.z || vPos.y >= area.w) discard;\n"
-	"#elif BILIN\n"
+	"#elif ONCE\n"
 	"  if (kill < 0.0) discard;\n"
 	"#endif\n"
 	"  return float4(rgb, a);\n"
