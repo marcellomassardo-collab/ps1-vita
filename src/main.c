@@ -1170,6 +1170,7 @@ int main(void)
 	s_show_fps = !file_exists(DATA "/nofps");
 	s_no60 = file_exists(DATA "/no60");
 	if (file_exists(DATA "/nopgxp")) gxr_pgxp = 0;
+	{ extern int gxr_thread; if (file_exists(DATA "/nogpt")) gxr_thread = 0; }
 	{ extern int gxr_tcache; if (file_exists(DATA "/notc")) gxr_tcache = 0; }
 	{ extern int gxr_tcpal; if (file_exists(DATA "/tcrgba")) gxr_tcpal = 0; }
 	{ extern int ps1v_pgxp_mem; if (file_exists(DATA "/nopmem")) ps1v_pgxp_mem = 0; }
@@ -1382,7 +1383,7 @@ int main(void)
 						slow = fast = 0;
 					}
 				}
-				if (s_fixres || s_vsr_fix || t < calm || t < s_gov_calm) // (the second after a change or the menu: its own hitch doesn't count)
+				if (s_fixres || t < calm || t < s_gov_calm) // (with the viewer open the resolution stays, the filter still follows the scene) (the second after a change or the menu: its own hitch doesn't count)
 					slow = fast = 0;
 				else if (slow >= 1 && gxr_bilinear) {
 					// texture smoothing follows the scene: off at the first slow half-second (it costs nothing to switch, unlike
@@ -1398,7 +1399,7 @@ int main(void)
 					bil_on_at = 0;
 					calm = t + 500000;
 					ps1v_log("bilinear off (%.1f fps, next try in %u s)", fps, bil_wait);
-				} else if (slow >= 2) {
+				} else if (slow >= 2 && !s_vsr_fix) {
 					slow = 0;
 					if (gxr_level < GXR_LEVELS - 1) {
 						if (up_at && t - up_at < 10000000 && up_wait < 600) up_wait *= 2; // the last step up didn't hold
