@@ -82,7 +82,7 @@ static const char *vs_prim_body =
 	"#endif\n"
 	"}\n";
 
-// KIND: 0 no texture, 1 4-bit, 2 8-bit, 3 15-bit, 4 4-bit decoded (texture cache). FILT: 0 all texels, 1 only opaque ones (bit 15 clear), 2 only semi ones.
+// KIND: 0 no texture, 1 4-bit, 2 8-bit, 3 15-bit, 4 decoded (texture cache), 5 the same filtered in the shader. FILT: 0 all texels, 1 only opaque ones (bit 15 clear), 2 only semi ones.
 // cfg: x alpha out for semi pixels (<0: opaque program, alpha = mask bit), y alpha out for opaque texels, z colour scale of
 // semi pixels (0.25 = mode 3), w force mask bit (E6)
 static const char *fs_prim_body =
@@ -141,6 +141,9 @@ static const char *fs_prim_body =
 	"  float ux = qx * 4.0 + (sub < 1.5 ? (sub < 0.5 ? 0.0 : 1.0) : (sub < 2.5 ? 2.0 : 3.0));\n"
 	"  float4 t = tex2D(vram, (float2(ux, floor(uv.y + 0.5)) + 0.5) * (1.0 / 256.0));\n" // (repeat: the page wraps, as u and v do)
 	"  return float4(t.rgb, step(0.5, t.a) * (2.0 - step(0.998, t.a)) - 1.0);\n"
+	"#elif KIND == 5\n"
+	"  float4 t = tex2D(vram, (uv + 0.5) * (1.0 / 256.0));\n"
+	"  return float4(t.rgb, step(0.5, t.a) * (2.0 - step(0.998, t.a)) - 1.0);\n"
 	"#else\n"
 	"  float4 t = fetch(vram, vTp.xy + uv);\n"
 	"#endif\n"
@@ -174,9 +177,21 @@ static const char *fs_prim_body =
 	"#if FLAT\n"
 	"  return float4(vCol.rgb, cfg.x < 0.0 ? 0.0 : 0.5);\n"
 	"#endif\n"
+	// what isn't drawn (kill < 0, outside the draw area) goes in one discard on the last line. With discards on the way
+	// the GPU also dropped good pixels, 3 of each 2x2 in whole 32x32 screen tiles: black dots over Crash 2's logos and
+	// islands, Tomb Raider's text, wherever a texture was filtered. (Without the filter it doesn't happen, and discarding at
+	// once is faster: Rayman 2's title 36 fps against 35)
+	"#if BILIN\n"
+	"  float kill = 1.0;\n"
+	"#define DROP(k) kill = min(kill, k);\n"
+	"#else\n"
+	"#define DROP(k) if ((k) < 0.0) discard;\n"
+	"#endif\n"
 	"#if CLIP\n"
 	"  float2 vPos = vPos3.xy / vPos3.z;\n"
+	"#if !BILIN\n"
 	"  if (vPos.x < area.x || vPos.y < area.y || vPos.x >= area.z || vPos.y >= area.w) discard;\n"
+	"#endif\n"
 	"#endif\n"
 	"#if KIND == 0\n"
 	"  float semi = 1.0;\n"
@@ -205,9 +220,10 @@ static const char *fs_prim_body =
 	"#if KIND == 4\n"
 	// decoded texture: the GPU's own bilinear filter, one fetch. Transparent texels are 0 in all four channels, so the
 	// filtered alpha is the covered share and rgb / alpha the average of the covered texels (as the shader version below);
-	// the semi-transparency flag from the nearest texel (the same memory with point sampling)
+	// the semi-transparency flag from the nearest texel (the same memory with point sampling). At the edge of a shape that
+	// texel can be a transparent one: 0.6 = blended like the rest, mask bit clear (as opaque it would cover the background)
 	"#define BILSAMP(ST, T, WW) { float4 c_ = tex2D(vlin, (ST) * (1.0 / 256.0)); float pa_ = tex2D(vram, (ST) * (1.0 / 256.0)).a; \\\n"
-	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), step(0.5, pa_) * (1.0 - step(0.998, pa_))); }\n"
+	"  WW = c_.a; T = float4(c_.rgb / max(c_.a, 0.0001), (0.6 + 0.4 * step(0.5, pa_)) * (1.0 - step(0.998, pa_))); }\n"
 	"#else\n"
 	// bilinear between the 4 texels around (transparent ones left out; less than half covered = transparent)
 	"#define BILSAMP(ST, T, WW) { float2 st_ = (ST) - 0.5; float2 b0 = floor(st_); float2 f = st_ - b0; \\\n"
@@ -224,12 +240,12 @@ static const char *fs_prim_body =
 	"  float4 ta; float Wa; float4 tb; float Wb;\n"
 	"  BILSAMP(CL(vTex - 0.25 * ax), ta, Wa)\n"
 	"  BILSAMP(CL(vTex + 0.25 * ax), tb, Wb)\n"
-	"  if (Wa + Wb < 1.0) discard;\n"
-	"  float4 t = (ta * Wa + tb * Wb) / (Wa + Wb);\n"
+	"  DROP(Wa + Wb - 1.0)\n"
+	"  float4 t = (ta * Wa + tb * Wb) / max(Wa + Wb, 0.0001);\n"
 	"#else\n"
 	"  float4 t; float W;\n"
 	"  BILSAMP(CL(vTex), t, W)\n"
-	"  if (W < 0.5) discard;\n"
+	"  DROP(W - 0.5)\n"
 	"#endif\n"
 	"  float semi = step(0.5, t.a);\n"
 	"#else\n"
@@ -242,19 +258,28 @@ static const char *fs_prim_body =
 	"#else\n"
 	"  float4 t = texel(vram, CLP(floor(vTex - 0.5 * (ddx(vTex) / ddx(vVp.x) + ddy(vTex) / ddy(vVp.y)) + 0.5)), vTp, vWin);\n"
 	"#endif\n"
-	"  if (t.a < 0.0) discard;\n"
+	"  DROP(t.a)\n"
 	"  float semi = t.a;\n"
 	"#endif\n"
+	"#if KIND == 4 && BILIN\n"
+	"  float mbit = step(0.8, t.a);\n"
+	"#else\n"
 	"  float mbit = semi;\n"
+	"#endif\n"
 	"#if FILT == 1\n"
-	"  if (semi > 0.5) discard;\n"
+	"  DROP(0.5 - semi)\n"
 	"#elif FILT == 2\n"
-	"  if (semi < 0.5) discard;\n"
+	"  DROP(semi - 0.5)\n"
 	"#endif\n"
 	"  float3 rgb = min(t.rgb * vCol.rgb * (255.0 / 128.0), 1.0);\n"
 	"#endif\n"
 	"  float a = cfg.x < 0.0 ? max(mbit, cfg.w) : (semi > 0.5 ? cfg.x : cfg.y);\n"
 	"  if (semi > 0.5) rgb *= cfg.z;\n"
+	"#if BILIN && CLIP\n"
+	"  if (kill < 0.0 || vPos.x < area.x || vPos.y < area.y || vPos.x >= area.z || vPos.y >= area.w) discard;\n"
+	"#elif BILIN\n"
+	"  if (kill < 0.0) discard;\n"
+	"#endif\n"
 	"  return float4(rgb, a);\n"
 	"}\n";
 
@@ -283,7 +308,7 @@ typedef struct {
 	GxParam vram, area, cfg, vlin; // (vlin: kind 4 with bilinear, the decoded texture with the GPU's filter)
 	int failed;
 } PrimProg;
-static PrimProg s_pp[5][3][5][2][4][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask, 3 none and a sprite][bilinear: 0 no, 1 bilinear, 2 anisotropic]
+static PrimProg s_pp[6][3][5][2][4][3]; // [kind][filt][blend][clip][win: 0 none, 1 power-of-two tiles, 2 any mask, 3 none and a sprite][bilinear: 0 no, 1 bilinear, 2 anisotropic]
 static GxProg *s_blit;
 static GxParam s_blit_src, s_blit_cfg;
 
@@ -295,7 +320,7 @@ static PrimProg *prim_prog(int kind, int filt, int blend, int clip, int win, int
 	const int spr = win == 3;
 	if (spr) win = 0;
 	if (!pp->p) {
-		static char src[8192], vsrc[2048]; // (the fragment body is ~3.7 KB)
+		static char src[12288], vsrc[2048];
 		snprintf(src, sizeof(src), "#define KIND %d\n#define FILT %d\n#define CLIP %d\n#define WIN %d\n#define FLAT %d\n#define BILIN %d\n#define CLAMP %d\n#define SPR %d\n%s", kind, filt, clip, win, gxr_test_flat, bil, kind && !win && (!spr || bil), spr, fs_prim_body);
 		// (a point-sampled sprite needs no clamp: its pixel centres are inside it, and it takes the texel under the centre)
 		snprintf(vsrc, sizeof(vsrc), "#define KIND %d\n#define CLIP %d\n#define WIN %d\n#define CLAMP %d\n%s", kind, clip, win, kind && !win && (!spr || bil), vs_prim_body);
@@ -336,7 +361,7 @@ static struct {
 	int kind, filt, blend, clip, win, bil;
 	float cfg[4];
 	int area[4];
-	const GxTex *ctex; // kind 4: the decoded texture
+	const GxTex *ctex; // kinds 4 and 5: the decoded texture
 } s_cur;
 static const GxTex *s_next_ctex; // (the decoded texture of the next primitive, kind 4)
 
@@ -372,7 +397,7 @@ static void batch_flush(void)
 			memcpy(s_last_cfg, s_cur.cfg, sizeof(s_last_cfg));
 			memcpy(s_last_area, s_cur.area, sizeof(s_last_area));
 		}
-		gx_set_tex(pp->vram, s_cur.kind == 4 ? s_cur.ctex : s_vram);
+		gx_set_tex(pp->vram, s_cur.kind >= 4 ? s_cur.ctex : s_vram);
 		if (s_cur.kind == 4 && s_cur.bil)
 			gx_set_tex(pp->vlin, s_cur.ctex + 1); // (the same texels, linear filter: TcEnt.t[1], RGBA cache only)
 		gx_draw(SCE_GXM_PRIMITIVE_TRIANGLES, v, gx_seq_indices(s_nv), s_nv);
@@ -386,7 +411,7 @@ static void batch_flush(void)
 // the batch state a primitive needs; flushes on a change
 static void batch_state(int kind, int filt, int blend, int clip, int win, int bil, const float *cfg, const int *area)
 {
-	if (s_nv && ((kind == 4 && s_cur.ctex != s_next_ctex) || s_cur.kind != kind || s_cur.filt != filt || s_cur.blend != blend || s_cur.clip != clip || s_cur.win != win || s_cur.bil != bil
+	if (s_nv && ((kind >= 4 && s_cur.ctex != s_next_ctex) || s_cur.kind != kind || s_cur.filt != filt || s_cur.blend != blend || s_cur.clip != clip || s_cur.win != win || s_cur.bil != bil
 			|| memcmp(s_cur.cfg, cfg, sizeof(s_cur.cfg)) || (clip && memcmp(s_cur.area, area, sizeof(s_cur.area)))))
 		batch_flush();
 	s_cur.clip = clip;
@@ -898,14 +923,16 @@ static void draw_poly(const PV *pv, int n, int tex, uint32_t tpage, uint32_t clu
 	// (the RGBA cache stays 4-bit only: 8-bit decoded there came out garbled, cause not found; the palette textures are right)
 	const GxTex *ct = !tex || !gxr_tcache || depth > 1 ? NULL : !pbil && gxr_tcpal ? tcp_get(depth, tpage, clx, cly)
 	                : depth == 0 ? tc_get(depth, tpage, clx, cly) : NULL;
-	// a 4-bit page with no decoded copy (rewritten every frame: FF9's text boxes) filtered in the shader came out as a black
-	// grid, at 20 fps: drawn point-sampled instead
-	if (pbil && depth == 0 && !ct) {
-		pbil = 0;
+	// 4-bit and 8-bit pages filtered in the shader straight from VRAM cost 8 reads a pixel (FF9's text boxes: 20 fps): 8-bit
+	// ones are filtered from the palette texture (kind 5, 4 reads instead of 8), and what has no copy (a page rewritten every frame) is drawn point-sampled
+	int k5 = 0;
+	if (pbil && depth <= 1 && !ct) {
 		if (gxr_tcache && gxr_tcpal) ct = tcp_get(depth, tpage, clx, cly);
+		k5 = ct && depth == 1;
+		pbil = k5;
 	}
 	s_next_ctex = ct;
-	const int kind = ct ? 4 : tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
+	const int kind = ct ? 4 + k5 : tex ? (depth == 0 ? 1 : depth == 1 ? 2 : 3) : 0;
 	uint16_t win[4] = { 0, 0, 0, 0 };
 	int winmode = 0;
 	if (tex && (s_win & 0x3ff)) {
@@ -1585,7 +1612,8 @@ void ps1v_gpu_flip(int src_x, int src_y, int x, int y, int w, int h, int hres, i
 		gxr_game_frames++;
 		s_upl_run = s_fprims ? 0 : s_upl_run + 1;
 		s_fprims = 0;
-	}
+	} else if (s_fprims)
+		s_upl_run = 0; // (Tekken 3 draws every picture at the same address: after its movie the uploaded one stayed, black)
 	s_disp.sx = src_x; s_disp.sy = src_y;
 	s_disp.x = x; s_disp.y = y; s_disp.w = w; s_disp.h = h;
 	s_disp.hres = hres; s_disp.vres = vres;
