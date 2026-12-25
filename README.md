@@ -33,6 +33,8 @@ core (linked in directly through its libretro entry points, no RetroArch).
   patch that slows a game down is taken back by itself.
 - Menu text in the Vita's own system font.
 - Pause menu (tap the screen): save/load state, settings, back to the list.
+- Games on several discs: "Disc in the console" in the pause menu. Works with an m3u, a PBP with all the discs, files named
+  `... (Disc 1)`, `... (Disc 2)`, and Adrenaline games with the same title. All the discs share the first one's memory card.
 - A PSVshell profile `ur0:data/PSVshell/profiles/PS1VITA01` can run the CPU
   at 500 MHz (the log shows the clocks).
 - Game list as an icon grid: `ux0:data/ps1v/previews/<name>.png` if present (the EBOOT.PBP folder name, or the file name without extension), else ICON0.PNG of PBP files, or `<game>.png` next to the game.

@@ -357,6 +357,7 @@ static int audio_thread(SceSize a, void *b)
 	while (s_audio_run) {
 		const unsigned avail = s_wr - s_rd;
 		if (avail >= (unsigned)grain) {
+			__sync_synchronize();
 			for (int i = 0; i < grain; i++) {
 				const unsigned k = (s_rd + i) % RING;
 				buf[i * 2] = s_ring[k * 2];
@@ -376,13 +377,16 @@ static size_t audio_batch(const int16_t *d, size_t frames)
 	int guard = 0;
 	while (s_wr - s_rd > 2048 && guard++ < 100)
 		{ const unsigned long long a = sceKernelGetProcessTimeWide(); sceKernelDelayThread(1000); t_audio += sceKernelGetProcessTimeWide() - a; }
+	unsigned wr = s_wr;
 	for (size_t i = 0; i < frames; i++) {
-		if (s_wr - s_rd >= RING) break;
-		const unsigned k = s_wr % RING;
+		if (wr - s_rd >= RING) break;
+		const unsigned k = wr % RING;
 		s_ring[k * 2] = d[i * 2];
 		s_ring[k * 2 + 1] = d[i * 2 + 1];
-		s_wr++;
+		wr++;
 	}
+	__sync_synchronize(); // (the samples first, then their count: the other core reads them)
+	s_wr = wr;
 	return frames;
 }
 static void audio_sample(int16_t l, int16_t r)
@@ -485,6 +489,7 @@ static const struct { const char *k, *v; } s_opt[] = {
 	{ "pcsx_rearmed_analog_combo", "l1+r1+start" }, // (the DualShock's ANALOG button)
 	{ NULL, NULL }
 };
+static struct retro_disk_control_ext_callback s_disk; // (games on several discs)
 static bool environment(unsigned cmd, void *data)
 {
 	switch (cmd) {
@@ -510,6 +515,8 @@ static bool environment(unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool *)data = s_opt_update; s_opt_update = false; return true;
 	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: ((struct retro_log_callback *)data)->log = core_log; return true;
 	case RETRO_ENVIRONMENT_GET_CAN_DUPE: *(bool *)data = true; return true;
+	case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: *(unsigned *)data = 1; return true;
+	case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: s_disk = *(const struct retro_disk_control_ext_callback *)data; return true;
 	case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION: *(unsigned *)data = 0; return true;
 	case RETRO_ENVIRONMENT_SET_VARIABLES: case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS: case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
 	case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL: case RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS: case RETRO_ENVIRONMENT_SET_GEOMETRY:
@@ -819,6 +826,72 @@ static int menu(void)
 	}
 }
 
+// ---------------------------------------------------------------- games on several discs
+// An m3u and a PBP with several discs inside tell the core themselves. Discs kept as separate files ("... (Disc 2).cue") or
+// folders (EBOOT.PBP with the same title) are found here and given to the core as an m3u, always in the same order: a
+// saved state remembers the disc by its place in it
+#define DISCS DATA "/discs.m3u"
+static int s_disc_want = -1; // chosen in the pause menu, changed when the game goes on
+static const char *disc_digit(const char *path) // the number in "(Disc 1)", "(Disk 1", "[CD1]"..., in the file's name
+{
+	const char *s = strrchr(path, '/');
+	static const char *const w[] = { "disc", "disk", "cd" };
+	for (s = s ? s + 1 : path; *s; s++)
+		if (*s == '(' || *s == '[')
+			for (int i = 0; i < 3; i++)
+				if (!strncasecmp(s + 1, w[i], strlen(w[i]))) {
+					const char *d = s + 1 + strlen(w[i]);
+					while (*d == ' ' || *d == '_') d++;
+					if (*d >= '1' && *d <= '8' && !isdigit((unsigned char)d[1])) return d;
+				}
+	return NULL;
+}
+static int same_game(const Game *a, const Game *b)
+{
+	const char *x = strrchr(a->path, '.'), *y = strrchr(b->path, '.');
+	if (!x || !y || strcasecmp(x, y)) return 0;
+	if (is_eboot(a->path)) { // (the same title; without one the name is the folder: never the same)
+		return is_eboot(b->path) && !strcmp(a->name, b->name);
+	}
+	const char *i = disc_digit(a->path), *j = disc_digit(b->path);
+	if (!i || !j) return 0;
+	const char *na = strrchr(a->path, '/') + 1, *nb = strrchr(b->path, '/') + 1; // (the file's name: each disc may have its folder)
+	if (i - na != j - nb || strncasecmp(na, nb, i - na)) return 0;
+	if (a != b && *i == *j) return 0; // (the same disc twice)
+	return !strncmp(i + 1, j + 1, strcspn(i + 1, ")]")); // (after the bracket: a disc's own title may follow)
+}
+static int cmp_path(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+static char s_first_disc[256]; // (its memory card serves all of them)
+static int discs_find(const char *game) // how many; more than one: written to DISCS
+{
+	const Game *me = NULL;
+	const char *d[8];
+	int n = 0;
+	for (int i = 0; i < s_ng && !me; i++) if (!strcmp(s_games[i].path, game)) me = &s_games[i];
+	for (int i = 0; me && i < s_ng && n < 8; i++) if (&s_games[i] == me || same_game(me, &s_games[i])) d[n++] = s_games[i].path;
+	if (n < 2) return n;
+	qsort(d, n, sizeof(d[0]), cmp_path);
+	FILE *f = fopen(DISCS, "w");
+	if (!f) return 1;
+	for (int i = 0; i < n; i++) {
+		fprintf(f, "%s\n", d[i]);
+		ps1v_log("disc %d: %s", i + 1, d[i]);
+		if (!strcmp(d[i], game) && s_disk.set_initial_image) s_disk.set_initial_image(i, game);
+	}
+	fclose(f);
+	snprintf(s_first_disc, sizeof(s_first_disc), "%s", d[0]);
+	return n;
+}
+static int disc_count(void) { return s_disk.get_num_images ? (int)s_disk.get_num_images() : 0; }
+static void disc_change(void) // the lid opened, the disc changed, the lid closed (the core keeps it open two seconds)
+{
+	if (s_disc_want < 0 || s_disc_want == (int)s_disk.get_image_index()) return;
+	s_disk.set_eject_state(true);
+	const int ok = s_disk.set_image_index(s_disc_want);
+	s_disk.set_eject_state(false);
+	ps1v_log("disc %d: %s", s_disc_want + 1, ok ? "in" : "FAILED");
+}
+
 // ---------------------------------------------------------------- memory card
 static char s_srm[300];
 static int s_exit_to; // 1 = game list, 2 = close
@@ -826,7 +899,8 @@ static uint32_t s_srm_sum;
 static uint32_t sum(const uint8_t *p, size_t n)
 {
 	uint32_t h = 2166136261u;
-	for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
+	const uint32_t *w = (const uint32_t *)p; // (whole words: it runs every second)
+	for (size_t i = 0; i < n / 4; i++) h = (h ^ w[i]) * 16777619u, h ^= h >> 15;
 	return h;
 }
 static void srm_load(void)
@@ -835,6 +909,12 @@ static void srm_load(void)
 	const size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
 	if (!m || !n) return;
 	FILE *f = fopen(s_srm, "rb");
+	if (!f) { // (switched off between the two steps of srm_save: the new card is whole, under the other name)
+		char tmp[310];
+		snprintf(tmp, sizeof(tmp), "%s.tmp", s_srm);
+		SceIoStat st;
+		if (sceIoGetstat(tmp, &st) >= 0 && st.st_size == (SceOff)n) { sceIoRename(tmp, s_srm); f = fopen(s_srm, "rb"); }
+	}
 	if (f) { fread(m, 1, n, f); fclose(f); }
 	s_srm_sum = sum(m, n);
 }
@@ -844,13 +924,16 @@ static void srm_save(int force)
 	const size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
 	if (!m || !n) return;
 	const uint32_t h = sum(m, n);
-	if (h == s_srm_sum && !force) return;
+	static uint32_t before;
+	const int still = h == before; // (a game writes its card over many frames: once it has finished)
+	before = h;
+	if (h == s_srm_sum || (!force && !still)) return;
 	char tmp[310];
 	snprintf(tmp, sizeof(tmp), "%s.tmp", s_srm);
 	FILE *f = fopen(tmp, "wb");
 	if (!f) return;
-	const int ok = fwrite(m, 1, n, f) == n;
-	fclose(f);
+	int ok = fwrite(m, 1, n, f) == n;
+	ok &= !fclose(f);
 	if (ok) { sceIoRemove(s_srm); sceIoRename(tmp, s_srm); s_srm_sum = h; }
 }
 
@@ -968,9 +1051,12 @@ static int state_save(void)
 	void *buf = sz ? malloc(sz) : NULL;
 	int ok = buf && retro_serialize(buf, sz);
 	if (ok) {
-		FILE *f = fopen(path, "wb");
+		char tmp[330];
+		snprintf(tmp, sizeof(tmp), "%s.tmp", path); // (the old one stays until the new one is whole)
+		FILE *f = fopen(tmp, "wb");
 		ok = f && fwrite(buf, 1, sz, f) == sz;
-		if (f) fclose(f);
+		if (f) ok &= !fclose(f);
+		if (ok) { sceIoRemove(path); ok = sceIoRename(tmp, path) >= 0; } else sceIoRemove(tmp);
 	}
 	free(buf);
 	ps1v_log("state save %s: %s (%u bytes)", path, ok ? "ok" : "FAILED", (unsigned)sz);
@@ -1008,15 +1094,16 @@ static int state_load(void)
 // then the settings as rows (name left, value in a box right). Arrows move, X presses / changes, left/right change values
 static int pause_menu(int in_game)
 {
-	enum { M_RESUME, M_SAVE, M_LOAD, M_LIST, M_QUIT, M_FPS, M_60, M_WIDE, M_BIL, M_RES, M_N };
+	enum { M_RESUME, M_SAVE, M_LOAD, M_LIST, M_QUIT, M_DISC, M_FPS, M_60, M_WIDE, M_BIL, M_RES, M_N };
 	enum { NB = M_QUIT + 1 }; // (the first NB items are buttons)
 	int vis[M_N], nv = 0, nbv = 0;
 	for (int i = 0; i < M_N; i++)
-		if (in_game || (i != M_SAVE && i != M_LOAD && i != M_LIST)) {
+		if (i == M_DISC ? in_game && disc_count() > 1 : in_game || (i != M_SAVE && i != M_LOAD && i != M_LIST)) {
 			vis[nv++] = i;
 			if (i < NB) nbv++;
 		}
 	char msg[64] = "";
+	s_disc_want = vis[nbv] == M_DISC ? (int)s_disk.get_image_index() : -1;
 	int sel = 0, wide_next = !file_exists(DATA "/4_3"), no60 = s_no60;
 	unsigned old = ~0u;
 	int was_touch = 1; // (the finger that opened the menu is still down)
@@ -1048,6 +1135,9 @@ static int pause_menu(int in_game)
 			return 0;
 		const int dir = on_btn ? 0 : (p & SCE_CTRL_LEFT) ? -1 : (p & (SCE_CTRL_RIGHT | SCE_CTRL_CROSS)) ? 1 : 0;
 		if (dir) switch (item) {
+		case M_DISC:
+			s_disc_want = (s_disc_want + dir + disc_count()) % disc_count();
+			break;
 		case M_FPS:
 			s_show_fps = !s_show_fps;
 			if (!s_show_fps) s_osd_fps[0] = 0;
@@ -1088,7 +1178,7 @@ static int pause_menu(int in_game)
 			snprintf(msg, sizeof(msg), state_save() ? "State saved" : "Saving the state FAILED");
 			break;
 		case M_LOAD:
-			if (state_load()) return 0;
+			if (state_load()) { s_disc_want = -1; return 0; } // (the state's own disc is in now)
 			snprintf(msg, sizeof(msg), "No saved state for this game");
 			break;
 		case M_LIST:
@@ -1120,8 +1210,9 @@ static int pause_menu(int in_game)
 		text(24, sy0, TS, "Settings", 0.6f, 0.8f, 1, 1);
 		fill(24, sy0 + 22, 936, sy0 + 23, 0.43f, 0.43f, 0.5f, 0.5f);
 		char val[M_N][64];
-		static const char *sname[M_N] = { [M_FPS] = "FPS counter", [M_60] = "60 fps patches (next start)", [M_WIDE] = "Screen (next start)",
+		static const char *sname[M_N] = { [M_DISC] = "Disc in the console", [M_FPS] = "FPS counter", [M_60] = "60 fps patches (next start)", [M_WIDE] = "Screen (next start)",
 			[M_BIL] = "Texture filter", [M_RES] = "Max resolution" };
+		snprintf(val[M_DISC], 64, "%d of %d", s_disc_want + 1, disc_count());
 		snprintf(val[M_FPS], 64, "%s", s_show_fps ? "On" : "Off");
 		snprintf(val[M_60], 64, "%s", no60 ? "Off" : "On");
 		snprintf(val[M_WIDE], 64, "%s", wide_next ? "16:9" : "4:3");
@@ -1146,6 +1237,17 @@ static int pause_menu(int in_game)
 		gx_end();
 		gx_swap();
 	}
+}
+
+static void card_name(const char *game, char *bn, int n)
+{
+	if (is_eboot(game)) { // EBOOT.PBP: the save takes the folder's name (the game's code)
+		snprintf(bn, n, "%s", game);
+		*strrchr(bn, '/') = 0;
+		const char *id = strrchr(bn, '/');
+		memmove(bn, id + 1, strlen(id));
+	} else
+		base_name(game, bn, n);
 }
 
 int main(void)
@@ -1213,7 +1315,7 @@ int main(void)
 	retro_set_input_poll(input_poll);
 	retro_set_input_state(input_state);
 	retro_init();
-	struct retro_game_info gi = { game, NULL, 0, NULL };
+	struct retro_game_info gi = { discs_find(game) > 1 ? DISCS : game, NULL, 0, NULL };
 	if (!retro_load_game(&gi)) {
 		ps1v_log("load failed");
 		for (int i = 0; i < 300; i++) {
@@ -1235,14 +1337,13 @@ int main(void)
 	load_patch();
 
 	char bn[200];
-	if (is_eboot(game)) { // EBOOT.PBP: the save takes the folder's name (the game's code)
-		snprintf(bn, sizeof(bn), "%s", game);
-		*strrchr(bn, '/') = 0;
-		const char *id = strrchr(bn, '/');
-		memmove(bn, id + 1, strlen(id));
-	} else
-		base_name(game, bn, sizeof(bn));
+	card_name(game, bn, sizeof(bn));
 	snprintf(s_srm, sizeof(s_srm), SAVES "/%s.srm", bn);
+	if (s_first_disc[0] && strcmp(s_first_disc, game) && !file_exists(s_srm)) { // (another disc: the card of the first, unless it has its own)
+		card_name(s_first_disc, bn, sizeof(bn));
+		snprintf(s_srm, sizeof(s_srm), SAVES "/%s.srm", bn);
+	}
+	ps1v_log("memory card: %s", s_srm);
 	srm_load();
 	{ // fixed resolution for this game (SAVES/<game>.res: 0 = 2x, 1 = 1.5x, 2 = 1.25x, 3 = 1x): the governor leaves it alone
 		char rp[256];
@@ -1457,6 +1558,7 @@ int main(void)
 				s_gov_reset = 1; // (the time in the menu is no slow frame)
 				was_touch = 1;
 				if (q) { s_exit_to = q; break; }
+				disc_change();
 			} else
 				was_touch = touch;
 		}
@@ -1464,9 +1566,9 @@ int main(void)
 			if (++quit > 30) break;
 		} else
 			quit = 0;
-		if (frame % 600 == 0) srm_save(0); // every ~10 s if it changed
+		if (frame % 60 == 0) srm_save(0); // (a second or two after the game saved: the app can be closed at any moment)
 	}
-	srm_save(0);
+	srm_save(1);
 	s_audio_run = 0;
 	sceKernelWaitThreadEnd(at, NULL, NULL);
 	retro_unload_game();
