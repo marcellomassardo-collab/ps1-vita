@@ -51,3 +51,7 @@ next to this folder as `../pcsx_rearmed`:
     cmake -S . -B b -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build b
 
 License: GPLv2 (as PCSX-ReARMed).
+
+---
+
+With the help of [Claude Code](https://claude.com/claude-code) (Claude Opus) :)
